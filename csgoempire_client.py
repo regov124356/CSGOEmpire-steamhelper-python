@@ -22,14 +22,13 @@ import asyncio
 import heapq
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from enum import IntEnum
 from typing import Any, Optional
 
 import aiohttp
 
 from logger import logger
-from debug_trace import RequestRateProbe, JsonlTracer  # request-level debug probes
 
 DEFAULT_HOST = "csgoempire.io"
 
@@ -50,6 +49,11 @@ PRIORITY_WARM = 3  # connection keep-alive pings — yield to everything
 WARM_IDLE = 8.0    # ping only if no bid has gone out for this long (seconds)
 WARM_CHECK = 4.0   # how often the warmer wakes to check idleness (seconds)
 WARM_PATH = "/trading/automation/status"  # light, read-only, authenticated GET
+
+# Block this many seconds LONGER than a 429's Retry-After: the real punishment
+# window can outlast what Empire reports, so resuming exactly on time re-trips
+# (seen in the logs). Small cushion; a re-trip's own Retry-After re-blocks anyway.
+BLOCK_CUSHION = 5.0
 
 # Per-endpoint limits Empire enforces on top of the global limit (any 429 blocks
 # ALL endpoints for 60s, so we throttle preventively to avoid them).
@@ -151,6 +155,11 @@ class _RateLimiter:
         while self._timestamps and now - self._timestamps[0] >= self.window:
             self._timestamps.popleft()
 
+    def blocked_remaining(self) -> float:
+        """Seconds left on a hard block (0.0 if not blocked). Lets a caller check
+        the global block before taking a slot on a tighter endpoint bucket."""
+        return max(0.0, self._blocked_until - time.monotonic())
+
     def _delay_until_slot(self, now: float) -> float:
         """Seconds until a slot is free, or 0.0 if one is free right now."""
         if now < self._blocked_until:
@@ -239,11 +248,11 @@ class CSGOEmpireClient:
         self._last_bid_activity: float = time.monotonic()
         self._closing: bool = False
         self._warmer_task: Optional[asyncio.Task] = None
-        # Request-level debug probes (see debug_trace.py). Disable via env
-        # DEBUG_TRACE_ENABLED=0. _rate_probe counts the burst that trips a 429;
-        # _tracer writes a per-request JSONL for offline analysis.
-        self._rate_probe = RequestRateProbe(window)
-        self._tracer = JsonlTracer()
+        # Rolling per-endpoint log of dispatched requests over the limiter window,
+        # so a 429 can be logged with the breakdown of the burst that tripped it
+        # (see _note_request / _log_429). In-memory deque — cheap on the hot path.
+        self._req_window = window
+        self._recent_reqs: deque[tuple[float, str]] = deque()
 
     # ------------------------------------------------------------------ #
     # session lifecycle
@@ -382,6 +391,26 @@ class CSGOEmpireClient:
         /deposit/123/bid and /deposit/456/bid map to the same ENDPOINT_LIMITS key."""
         return f"{method} {re.sub(r'/\d+', '/<id>', path)}"
 
+    def _note_request(self, endpoint_key: str) -> None:
+        """Record one dispatched request in the rolling window (for the 429
+        breakdown). In-memory deque append + prune — cheap on the hot path."""
+        now = time.monotonic()
+        self._recent_reqs.append((now, endpoint_key))
+        cutoff = now - self._req_window
+        while self._recent_reqs and self._recent_reqs[0][0] < cutoff:
+            self._recent_reqs.popleft()
+
+    def _log_429(self, method: str, path: str, wait: float) -> None:
+        """Warn on a server 429 with the trailing-window per-endpoint breakdown —
+        the most useful clue for which burst tripped the account-wide limit."""
+        now = time.monotonic()
+        cutoff = now - self._req_window
+        recent = [ep for ts, ep in self._recent_reqs if ts >= cutoff]
+        breakdown = ", ".join(f"{ep}={n}" for ep, n in Counter(recent).most_common())
+        logger.warning(
+            f"[ratelimit] 429 on {method} {path} — blocking {wait:.0f}s | "
+            f"{len(recent)} req/{self._req_window:.0f}s: {breakdown}")
+
     async def _request(self, method: str, path: str, *,
                        params: Optional[dict] = None,
                        json: Optional[Any] = None,
@@ -396,12 +425,16 @@ class CSGOEmpireClient:
         endpoint_limiter = self._endpoint_limiters.get(self._endpoint_key(method, path))
         attempt = 0
 
-        seq = self._tracer.next_seq()  # correlate retries of one call across traces
         while True:
-            queued_at = time.monotonic()  # TEMP(req-debug)
             # Acquire the tighter endpoint bucket first, then the global one, so a
             # request only takes a global slot once its endpoint slot is free.
             try:
+                # A fail_fast caller must bail on the GLOBAL hard block before it
+                # takes an endpoint slot — otherwise the bail leaves a phantom slot
+                # in the endpoint bucket (the request never went out). Pre-check here
+                # so the endpoint bucket is only touched when the request can proceed.
+                if fail_fast_429 and self._limiter.blocked_remaining() > 0:
+                    raise _RateLimitBlocked(self._limiter.blocked_remaining())
                 if endpoint_limiter is not None:
                     await endpoint_limiter.acquire(priority, fail_fast=fail_fast_429)
                 await self._limiter.acquire(priority, fail_fast=fail_fast_429)
@@ -413,28 +446,22 @@ class CSGOEmpireClient:
                              f"hard-blocked ~{blocked.retry_after:.0f}s")
                 raise CSGOEmpireError(
                     f"Rate limited on {method} {path}", status=429)
-            self._rate_probe.record(self._endpoint_key(method, path))
-            sent_at = time.monotonic()  # TEMP(req-debug)
+            self._note_request(self._endpoint_key(method, path))
             if bid:
                 # Mark bid-connection activity so the warmer only pings when the
                 # dedicated bid connection has actually gone idle.
-                self._last_bid_activity = sent_at
-            wait_ms = round((sent_at - queued_at) * 1000)  # TEMP(req-debug)
+                self._last_bid_activity = time.monotonic()
             try:
                 async with session.request(method, url, params=params,
                                            json=json) as resp:
-                    http_ms = round((time.monotonic() - sent_at) * 1000)  # TEMP(req-debug)
                     self._note_rate_headers(resp.headers)
 
                     if resp.status == 429:
-                        self._rate_probe.report_429(method, path)
-                        self._tracer.trace({
-                            "seq": seq, "attempt": attempt, "method": method,
-                            "path": path, "params": params, "body_sent": json,
-                            "status": 429, "outcome": "429",
-                            "wait_ms": wait_ms, "http_ms": http_ms})
-                        wait = self._retry_after(resp.headers, 60.0)
+                        wait = self._retry_after(resp.headers, 60.0) + BLOCK_CUSHION
                         self._limiter.block_for(wait)
+                        # Log the 429 with the trailing-window per-endpoint breakdown
+                        # so we can see which burst tripped it (key 429 forensic).
+                        self._log_429(method, path, wait)
                         # Time-sensitive callers (bids) raise immediately rather
                         # than block up to ~60s waiting out the rate limit.
                         if fail_fast_429 or attempt >= self.max_retries:
@@ -447,11 +474,8 @@ class CSGOEmpireClient:
 
                     if resp.status >= 500:
                         text = await resp.text()
-                        self._tracer.trace({
-                            "seq": seq, "attempt": attempt, "method": method,
-                            "path": path, "params": params, "body_sent": json,
-                            "status": resp.status, "outcome": "5xx",
-                            "body": text, "wait_ms": wait_ms, "http_ms": http_ms})
+                        logger.error(f"[http] {resp.status} on {method} {path} "
+                                     f"(attempt {attempt}) — {str(text)[:300]}")
                         if attempt >= self.max_retries:
                             raise CSGOEmpireError(
                                 f"Server error {resp.status} on {method} {path}",
@@ -461,24 +485,19 @@ class CSGOEmpireClient:
                         continue
 
                     data = await self._parse(resp)
-                    self._tracer.trace({
-                        "seq": seq, "attempt": attempt, "method": method,
-                        "path": path, "params": params, "body_sent": json,
-                        "status": resp.status,
-                        "outcome": "http_error" if resp.status >= 400 else "ok",
-                        "body": data, "wait_ms": wait_ms, "http_ms": http_ms})
                     if resp.status >= 400:
+                        # 4xx that isn't 429: callers surface the business message
+                        # (seller cap, outbid, ...); keep the client log at debug.
+                        logger.debug(f"[http] {resp.status} on {method} {path} "
+                                     f"— {str(data)[:300]}")
                         raise CSGOEmpireError(
                             f"HTTP {resp.status} on {method} {path}",
                             status=resp.status, payload=data)
                     return data
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                self._tracer.trace({
-                    "seq": seq, "attempt": attempt, "method": method,
-                    "path": path, "params": params, "body_sent": json,
-                    "outcome": "neterr", "error": str(err), "wait_ms": wait_ms,
-                    "http_ms": round((time.monotonic() - sent_at) * 1000)})
+                logger.error(f"[http] network error on {method} {path} "
+                             f"(attempt {attempt}): {err}")
                 if attempt >= self.max_retries:
                     raise CSGOEmpireError(
                         f"Network error on {method} {path}: {err}") from err

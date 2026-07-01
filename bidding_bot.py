@@ -6,8 +6,9 @@ or below our own valuation (price_empire in the DB, produced by PriceService fro
 CSFloat resale value). Winning below our valuation is the margin.
 
 This is the buying counterpart to TradeBot (which accepts the resulting trades).
-It runs in the same process as TradeBot (enabled with `main.py --bidder`) so both
-share one CSGOEmpireClient, and therefore one rate-limit window.
+It runs in its own isolated process (spawned by main.py) with its own
+CSGOEmpireClient and rate-limit slice, reading prices from Redis across the
+process boundary.
 
 REST (place bid / list auctions / metadata) goes through CSGOEmpireClient; only
 the websocket transport and the bidding strategy live here.
@@ -70,6 +71,17 @@ MARKET_SCAN_PER_PAGE = 100
 # metadata and only refetched at most once per this window (coalesces the burst
 # of trade_status events that all signal the same balance change).
 BALANCE_TTL = 5.0
+# Debounce the authoritative get_active_auctions refresh. Each won auction is added
+# to the id->name map locally (we already have id+name from the event), so we only
+# need the full GET occasionally (to prune ended auctions + _my_bids). Without this,
+# a seller-dump storm fires one get_active_auctions per win — a top 429 amplifier.
+AUCTIONS_REFRESH_INTERVAL = 30.0
+# After a seller-cap (or seller-unavailable) reject on a market_name, pause bidding
+# NEW auctions of that name for this long. A burst of identical cases is one
+# seller's dump, so the anonymous auctions can't be filtered by seller id — the name
+# is the proxy: pausing it skips the rest of that seller's dump (which would all just
+# re-cap and burn bid POSTs into a 429). The capped name is still buy-now-watched.
+NAME_BACKOFF = 45.0
 
 # Empire error messages we react to specifically.
 ERR_ONE_TRADE = "You can only make one trade at a time. Please wait a moment and try again."
@@ -80,6 +92,9 @@ ERR_OUTBID = ("This item has already been bid on for a higher amount",
 # Per-seller cap: we already hold 5 active trades with this seller, so the bid is
 # refused. The skin is registered for a deferred buy-now sweep (see _watch_for_buynow).
 ERR_SELLER_CAP = "You've reached the limit of active trades with this seller"
+# A seller-level temporary block (distinct from the 5-trade cap): the seller can't
+# trade with us right now. Same effect as the cap — treat it identically.
+ERR_SELLER_UNAVAILABLE = "This seller cannot trade with you at the moment"
 # Server's way of saying we're already winning this auction — terminal success,
 # not an error: there is nothing to escalate.
 ERR_ALREADY_HIGHEST = "Your current offer is already the highest one!"
@@ -157,9 +172,13 @@ class BiddingBot:
         # seller slot until bought, gone, or expired (BUYNOW_RETRY_MAX_AGE).
         self._buynow_retry: dict[str, float] = {}
         self._buynow_lock = asyncio.Lock()
+        # market_name -> ts until which we pause bidding new auctions of it, set on a
+        # seller-cap/unavailable reject to skip the rest of one seller's dump (T2).
+        self._name_backoff: dict[str, float] = {}
         self._meta: dict | None = None
         self._balance: int = 0          # cached, coins*100
         self._last_refresh: float = 0.0  # monotonic time of last metadata fetch
+        self._last_auctions_refresh: float = 0.0  # monotonic; debounces the GET
         self._stopping = False          # set by stop() for graceful shutdown
         self._register_handlers()
 
@@ -268,7 +287,12 @@ class BiddingBot:
     # auction events
     # ------------------------------------------------------------------ #
     async def _on_new_item(self, items) -> None:
-        await asyncio.gather(*(self._consider_new_item(i) for i in items))
+        # Sequential (not gather): bids serialize on _bid_lock anyway, so gather bought
+        # no real parallelism — and processing in order lets a seller-cap on one item
+        # set the name backoff (T2) BEFORE the next identical item in the SAME batch is
+        # considered, so the rest of a one-batch dump is skipped too (closes N1).
+        for item in items:
+            await self._consider_new_item(item)
 
     async def _consider_new_item(self, item) -> None:
         item_id = item.get("id")
@@ -276,6 +300,18 @@ class BiddingBot:
         market_value = item.get("market_value")
         if item_id is None or market_name is None or market_value is None:
             return
+
+        # T2: skip a name we were just seller-capped on — a burst of identical cases
+        # is one seller's dump, so bidding the rest would only re-cap and burn POSTs.
+        # Still extend the buy-now watch to THIS auction's end, so the later market
+        # sweep covers the whole dump (not just the auction that first tripped the
+        # cap) — the dump lands on buy-now over several seconds.
+        until = self._name_backoff.get(market_name)
+        if until is not None:
+            if time.time() < until:
+                self._watch_for_buynow(market_name, item.get("auction_ends_at"))
+                return
+            del self._name_backoff[market_name]
 
         bid_max = self._fresh_bid_max(market_name)
         if bid_max is None:
@@ -296,7 +332,11 @@ class BiddingBot:
                         f"market {market_value / 100:.2f} C / max {bid_max / 100:.2f} C")
             result = await self._place_bid(item_id, int(market_value), bid_max)
             if result is BidResult.SUCCESS:
-                await self._get_active_auctions()
+                # Remember this win locally (we have id+name from the event); the
+                # authoritative GET is debounced so a seller-dump storm doesn't fire
+                # one get_active_auctions per win (a top 429 amplifier).
+                await self._remember_auction(item_id, market_name)
+                await self._refresh_active_auctions()
             elif result is BidResult.NO_BALANCE:
                 await self._refresh_user_and_filters()
             elif result in (BidResult.SELLER_CAP, BidResult.RATE_LIMITED):
@@ -308,6 +348,9 @@ class BiddingBot:
                 self._watch_for_buynow(market_name, item.get("auction_ends_at"))
                 logger.info(f"[market] {market_name} — will sweep buy-now after "
                             f"auction ends (couldn't bid)")
+                if result is BidResult.SELLER_CAP:
+                    # Pause new auctions of this name — skip the rest of the dump.
+                    self._name_backoff[market_name] = time.time() + NAME_BACKOFF
         finally:
             self._bidding_items.discard(item_id)
 
@@ -654,27 +697,51 @@ class BiddingBot:
                         logger.info(f"[bid] {item_id} not enough balance to bid")
                         return BidResult.NO_BALANCE
 
-                    if ERR_SELLER_CAP in message:
-                        # 5-trade cap with this seller. Worth a buy-now watch only if
-                        # the auction wasn't contested (a contested one is won, never
-                        # buy-now).
+                    if ERR_SELLER_CAP in message or ERR_SELLER_UNAVAILABLE in message:
+                        # 5-trade cap or a temporary seller block. Worth a buy-now
+                        # watch + name backoff only if the auction wasn't contested (a
+                        # contested one is won, never buy-now).
                         if saw_competitor:
-                            logger.info(f"[bid] {item_id} seller trade cap "
+                            logger.info(f"[bid] {item_id} seller cap/unavailable "
                                         f"(contested) — leaving it")
                             return BidResult.FAILED
-                        logger.info(f"[bid] {item_id} seller trade cap")
+                        logger.info(f"[bid] {item_id} seller cap/unavailable")
                         return BidResult.SELLER_CAP
 
                     # Anything we don't specifically handle is genuinely unexpected.
                     logger.error(f"[bid] {item_id} rejected — {message or err}")
                     return BidResult.FAILED
 
-    async def _get_active_auctions(self) -> None:
+    async def _remember_auction(self, item_id, market_name: str) -> None:
+        """Add a just-won auction to the id->name map from the event data we already
+        hold, so we can defend it against later outbids without a get_active_auctions
+        GET. A win burst would otherwise fire one GET each (the main GET amplifier in
+        a seller-dump storm)."""
+        async with self._auctions_lock:
+            self._active_auctions[item_id] = market_name
+
+    async def _refresh_active_auctions(self, *, force: bool = False) -> None:
+        """Debounced authoritative refresh (rebuilds the id->name map + prunes
+        _my_bids). Per-win map updates are done locally by _remember_auction, so this
+        only needs to run occasionally — a win burst no longer storms GET /auctions."""
+        now = time.monotonic()
+        if not force and now - self._last_auctions_refresh < AUCTIONS_REFRESH_INTERVAL:
+            return
+        prev = self._last_auctions_refresh
+        self._last_auctions_refresh = now  # reserve the slot so races don't stack GETs
+        if not await self._get_active_auctions():
+            # GET failed — roll the stamp back so the next trigger retries instead of
+            # sitting out the full debounce with a stale map (N2).
+            self._last_auctions_refresh = prev
+
+    async def _get_active_auctions(self) -> bool:
+        """Rebuild the id->name map + prune _my_bids from the authoritative list.
+        Returns False on a fetch error so the debounce can retry sooner."""
         try:
             resp = await self.empire.get_active_auctions()
         except CSGOEmpireError as err:
             logger.error(f"[auction] fetch active failed: {err}")
-            return
+            return False
         auctions = resp.get("active_auctions") or []
         async with self._auctions_lock:
             self._active_auctions = {a["id"]: a["market_name"] for a in auctions}
@@ -684,6 +751,7 @@ class BiddingBot:
                          if i in self._active_auctions}
         if not auctions:
             logger.info("[auction] none active")
+        return True
 
     async def _market_name_for(self, item_id) -> str | None:
         async with self._auctions_lock:

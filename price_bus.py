@@ -88,9 +88,13 @@ class PriceSubscriber:
         self._pubsub = self._redis.pubsub()
         await self._pubsub.subscribe(PRICES_CHANNEL)
         snap = await self._redis.hgetall(PRICES_HASH)
-        for raw in snap.values():
-            self._apply(raw)
-        self.count = len(snap)
+        # Seed the bulk snapshot via warm() (NOT set()) so it does NOT fire the
+        # cache's on-set listener — otherwise the bidder would kick off a market
+        # scan for every seeded skin at once. Live deltas in listen() use set()
+        # (triggering), which is the intended one-scan-per-fresh-price behaviour.
+        rows = [r for r in (self._parse(raw) for raw in snap.values()) if r]
+        self._cache.warm(rows)
+        self.count = len(rows)
 
     async def listen(self) -> None:
         """Apply live price deltas until cancelled."""
@@ -99,12 +103,21 @@ class PriceSubscriber:
                 self._apply(msg["data"])
 
     def _apply(self, raw: bytes) -> None:
+        parsed = self._parse(raw)
+        if parsed is not None:
+            self._cache.set(*parsed)
+
+    @staticmethod
+    def _parse(raw: bytes):
+        """Decode a bus message to ``(market_name, price_empire, updated_at)``, or
+        None if it's malformed."""
         try:
             m = json.loads(raw)
-            self._cache.set(m["market_name"], int(m["price_empire"]),
-                            datetime.fromisoformat(m["updated_at"]))
+            return (m["market_name"], int(m["price_empire"]),
+                    datetime.fromisoformat(m["updated_at"]))
         except Exception as e:
             logger.error(f"[pricebus] bad message dropped: {e}")
+            return None
 
     async def close(self) -> None:
         try:
