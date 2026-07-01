@@ -123,29 +123,44 @@ class Logger:
         if not os.path.exists(log_dir):
             os.makedirs(log_dir)
 
-        current_date = datetime.now().strftime("%Y-%m-%d")
-        log_file = os.path.join(log_dir, f"steam_trading_{current_date}.log")
+        self._log_dir = log_dir
+        self._src_filter = _SourceFilter()
+        self._plain_fmt = logging.Formatter(
+            '%(asctime)s - %(source)s - %(levelname)s - %(message)s')
 
         self.logger = logging.getLogger("SteamTradingLogger")
         self.logger.setLevel(logging.DEBUG)
 
         if not self.logger.handlers:
-            src_filter = _SourceFilter()
-            plain_fmt = logging.Formatter('%(asctime)s - %(source)s - %(levelname)s - %(message)s')
-            color_fmt = ColoredFormatter('%(asctime)s - %(source)s - %(levelname)s - %(message)s')
-
-            file_handler = logging.FileHandler(log_file, encoding='utf-8')
-            file_handler.setLevel(logging.DEBUG)
-            file_handler.setFormatter(plain_fmt)
-            file_handler.addFilter(src_filter)
-
+            self._file_handler = self._make_file_handler("")
+            color_fmt = ColoredFormatter(
+                '%(asctime)s - %(source)s - %(levelname)s - %(message)s')
             console_handler = logging.StreamHandler()
             console_handler.setLevel(logging.INFO)
             console_handler.setFormatter(color_fmt)
-            console_handler.addFilter(src_filter)
+            console_handler.addFilter(self._src_filter)
 
-            self.logger.addHandler(file_handler)
+            self.logger.addHandler(self._file_handler)
             self.logger.addHandler(console_handler)
+
+    def _make_file_handler(self, suffix: str) -> logging.FileHandler:
+        current_date = datetime.now().strftime("%Y-%m-%d")
+        tag = f"_{suffix}" if suffix else ""
+        log_file = os.path.join(self._log_dir, f"steam_trading{tag}_{current_date}.log")
+        h = logging.FileHandler(log_file, encoding='utf-8')
+        h.setLevel(logging.DEBUG)
+        h.setFormatter(self._plain_fmt)
+        h.addFilter(self._src_filter)
+        return h
+
+    def set_logfile_suffix(self, suffix: str) -> None:
+        """Retarget the file handler to a per-process log file. Two processes must
+        not write the same file (FileHandler isn't multiprocess-safe), so the
+        spawned bidder calls this first thing to get its own log."""
+        self.logger.removeHandler(self._file_handler)
+        self._file_handler.close()
+        self._file_handler = self._make_file_handler(suffix)
+        self.logger.addHandler(self._file_handler)
 
     def debug(self, message):
         self.logger.debug(message)
@@ -167,6 +182,11 @@ class Logger:
 
     def prefixed(self, prefix: str) -> _PrefixedLogger:
         return _PrefixedLogger(self.logger, prefix)
+
+    def set_logfile_suffix_safe(self, suffix: str) -> None:
+        """Public wrapper; no-op if handlers weren't set up (defensive)."""
+        if getattr(self, "_file_handler", None) is not None:
+            self.set_logfile_suffix(suffix)
 
 
 logger = Logger()

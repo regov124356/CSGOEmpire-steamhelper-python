@@ -13,11 +13,14 @@ roughly every ~14 minutes.
 
 import asyncio
 import math
+from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
 
 from logger import logger
 from db import DB
+from price_cache import PriceCache
+from price_bus import PricePublisher
 from csfloatclient import CSFloatClient, CSFloatError
 
 CSFLOAT_FEE = 0.98  # CSFloat takes a 2% fee
@@ -26,10 +29,18 @@ ERROR_BACKOFF = 60  # longer wait when an entire pass failed (CSFloat down / 403
 
 
 class PriceService:
-    def __init__(self, client: CSFloatClient, db: DB, divider: float):
+    def __init__(self, client: CSFloatClient, db: DB, divider: float,
+                 cache: Optional[PriceCache] = None,
+                 publisher: Optional[PricePublisher] = None):
         self.client = client
         self.db = db
         self.divider = divider
+        # Optional: when the bidder runs in-process, the same PriceCache is shared
+        # so each refresh is mirrored in memory for the bidder's hot path.
+        self.cache = cache
+        # Optional: when the bidder runs in its own process, refreshes are also
+        # published to Redis so the bidder can read them across the boundary.
+        self.publisher = publisher
 
     # ------------------------------------------------------------------ #
     # price computation
@@ -106,6 +117,14 @@ class PriceService:
             empire_price, float_price = result
             await self.db.update_items_prices(
                 id=item_id, price_empire=empire_price, price_float=float_price)
+            # Naive UTC to match the DB's SYSUTCDATETIME() and the bidder's
+            # freshness clock; tiny app/DB clock skew is irrelevant at the 1h
+            # staleness threshold.
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            if self.cache is not None:
+                self.cache.set(market_hash_name, empire_price, now_utc)
+            if self.publisher is not None:
+                await self.publisher.publish(market_hash_name, empire_price, now_utc)
             return True
         except CSFloatError as e:
             logger.error(f"Price fetch failed for {market_hash_name}: {e}")
