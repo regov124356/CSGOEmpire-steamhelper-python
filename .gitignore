@@ -184,3 +184,6 @@ pyrightconfig.json
 # runtime logs + one-off API dumps
 /logs/
 response.json
+
+# DB data seeds (personal data — keep local, out of the repo)
+db/init/*seed*.sql

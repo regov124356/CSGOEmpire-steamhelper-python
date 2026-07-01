@@ -1,118 +1,96 @@
 from logger import logger
 import asyncio
+from decimal import Decimal
 
-import pyodbc
+import asyncpg
 
-# SQLSTATEs that mean "the connection dropped" -> reconnect and retry.
-_CONNECTION_SQLSTATES = {'08S01', '08003', '08007', '08S02'}
+# Postgres SQLSTATE classes that mean "connection dropped" -> retry once the pool
+# hands back a fresh connection. 08xxx = connection exceptions, 57P = admin
+# shutdown / crash. Most reconnection is handled by the pool itself.
+_CONNECTION_SQLSTATES = {"08000", "08003", "08006", "08001", "08004",
+                         "57P01", "57P02", "57P03"}
 
 
 class DBError(Exception):
     """Raised when a query keeps failing after exhausting retries."""
 
 
+def _num(v) -> Decimal | None:
+    """Coerce a float/int price to Decimal for a numeric column (asyncpg rejects
+    raw float for numeric). None passes through."""
+    return None if v is None else Decimal(str(v))
+
+
 class DB:
     def __init__(self, user: str, password: str, host: str, database: str,
-                 *, retries: int = 3, retry_delay: float = 3.0):
-        self._config = (
-            'DRIVER={ODBC Driver 17 for SQL Server};'
-            f'SERVER={host};DATABASE={database};UID={user};PWD={password}'
-        )
+                 *, port: int = 5432, retries: int = 3, retry_delay: float = 3.0,
+                 min_size: int = 1, max_size: int = 5):
+        self._conn_kwargs = dict(user=user, password=password, host=host,
+                                 port=port, database=database,
+                                 min_size=min_size, max_size=max_size)
         self._retries = retries
         self._retry_delay = retry_delay
-        self._connection = None
-        # Serialises access to the single pyodbc connection (not thread-safe for
-        # concurrent cursors). Created here; safe outside a running loop in 3.10+.
-        self._lock = asyncio.Lock()
-        self.connection_connect()
+        self._pool: asyncpg.Pool | None = None
 
     # ------------------------------------------------------------------ #
     # connection management
     # ------------------------------------------------------------------ #
-    def connection_connect(self) -> None:
+    async def connect(self) -> None:
+        """Open the connection pool. Must be awaited once before any query."""
         try:
-            self._connection = pyodbc.connect(self._config, autocommit=False)
+            self._pool = await asyncpg.create_pool(**self._conn_kwargs)
             logger.info("Connected to the database.")
-        except pyodbc.Error as err:
-            logger.exception(f"Error in connection_connect: {err}")
+        except (asyncpg.PostgresError, OSError) as err:
+            logger.exception(f"Error in connect: {err}")
             raise
 
-    def connection_close(self) -> None:
-        try:
-            if self._connection:
-                self._connection.close()
-        except pyodbc.Error as err:
-            logger.exception(f"Error in connection_close: {err}")
-
-    def connection_reconnect(self) -> None:
-        self.connection_close()
-        self.connection_connect()
-
-    def is_connected(self) -> bool:
-        try:
-            with self._connection.cursor() as cursor:
-                cursor.execute("SELECT 1;")
-            return True
-        except pyodbc.Error:
-            return False
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
 
     @staticmethod
-    def is_connection_error(err: pyodbc.Error) -> bool:
-        sqlstate = getattr(err, 'sqlstate', None)
-        if sqlstate in _CONNECTION_SQLSTATES:
+    def is_connection_error(err: Exception) -> bool:
+        if isinstance(err, (asyncpg.PostgresConnectionError,
+                            asyncpg.ConnectionDoesNotExistError,
+                            asyncpg.InterfaceError, OSError)):
             return True
-        if sqlstate == 'HY000' and 'connection' in str(err).lower():
-            return True
-        return 'connection' in str(err).lower()
-
-    def _safe_reconnect(self) -> None:
-        try:
-            self.connection_reconnect()
-        except pyodbc.Error as err:
-            logger.exception(f"Reconnect failed: {err}")
+        sqlstate = getattr(err, "sqlstate", None)
+        return sqlstate in _CONNECTION_SQLSTATES
 
     # ------------------------------------------------------------------ #
-    # generic execution: one place for locking, threading and retries
+    # generic execution: one place for retries on transient errors
     # ------------------------------------------------------------------ #
-    async def _execute(self, query: str, params: tuple = (), *,
-                       fetch: str | None = None, commit: bool = False):
-        """Run a query off the event loop, retrying on transient DB errors.
+    async def _run(self, query: str, args: tuple = (), *, fetch: str | None = None):
+        """Run a query with retry on transient connection errors. The pool serves a
+        live connection per call (no shared single connection, no manual locking).
 
-        fetch: None | "one" | "all". Returns the fetched rows (or None).
-        Raises DBError if every attempt fails.
+        fetch: None | "one" | "all". Returns fetched row(s) as tuple/list[tuple],
+        or None. Raises DBError if every attempt fails.
         """
-        async with self._lock:
-            last_err = None
-            for _ in range(self._retries):
-                try:
-                    return await asyncio.to_thread(self._execute_sync, query, params, fetch, commit)
-                except pyodbc.Error as err:
-                    last_err = err
-                    logger.exception(
-                        f"DB error [{getattr(err, 'sqlstate', None)}] on query: {query}")
-                    if self.is_connection_error(err):
-                        await asyncio.to_thread(self._safe_reconnect)
-                    await asyncio.sleep(self._retry_delay)
-            raise DBError(f"Query failed after {self._retries} attempts: {query}") from last_err
-
-    def _execute_sync(self, query: str, params: tuple, fetch: str | None, commit: bool):
-        try:
-            with self._connection.cursor() as cursor:
-                cursor.execute(query, params)
-                result = None
-                if fetch == "all":
-                    result = cursor.fetchall()
-                elif fetch == "one":
-                    result = cursor.fetchone()
-                if commit:
-                    self._connection.commit()
-                return result
-        except pyodbc.Error:
+        if self._pool is None:
+            raise DBError("DB.connect() was not awaited before use")
+        last_err = None
+        for _ in range(self._retries):
             try:
-                self._connection.rollback()
-            except pyodbc.Error:
-                pass
-            raise
+                async with self._pool.acquire() as conn:
+                    if fetch == "all":
+                        rows = await conn.fetch(query, *args)
+                        return [tuple(r) for r in rows]
+                    if fetch == "one":
+                        row = await conn.fetchrow(query, *args)
+                        return tuple(row) if row is not None else None
+                    # Return the command status (e.g. "INSERT 0 1"); callers that
+                    # don't care ignore it, add_purchase_skin parses the row count.
+                    return await conn.execute(query, *args)
+            except (asyncpg.PostgresError, OSError) as err:
+                last_err = err
+                logger.exception(
+                    f"DB error [{getattr(err, 'sqlstate', None)}] on query: {query}")
+                if not self.is_connection_error(err):
+                    break  # logic/constraint error won't fix itself; fail fast
+                await asyncio.sleep(self._retry_delay)
+        raise DBError(f"Query failed: {query}") from last_err
 
     # ------------------------------------------------------------------ #
     # queries
@@ -122,48 +100,100 @@ class DB:
             "SELECT i.id, i.market_hash_name "
             "FROM items i JOIN item_prices ip ON i.id = ip.item_id"
         )
-        return await self._execute(query, fetch="all")
+        return await self._run(query, fetch="all")
+
+    async def get_all_item_prices(self) -> list[tuple]:
+        """Every priced item as ``(market_hash_name, price_empire,
+        price_updated_at)``. Warms PriceCache at startup; ``price_updated_at`` is
+        naive UTC and may be NULL."""
+        query = (
+            "SELECT i.market_hash_name, ip.price_empire, ip.price_updated_at "
+            "FROM item_prices ip JOIN items i ON ip.item_id = i.id"
+        )
+        return await self._run(query, fetch="all")
 
     async def get_item_price(self, market_hash_name: str) -> tuple | None:
         """Our max Empire price and when it was last refreshed, as
-        ``(price_empire, price_updated_at)``, or None if the item isn't
-        tracked/priced. ``price_updated_at`` is naive UTC (from SYSUTCDATETIME)
-        and may be NULL for a never-refreshed row; the caller decides freshness."""
+        ``(price_empire, price_updated_at)``, or None if untracked/unpriced.
+        ``price_updated_at`` is naive UTC and may be NULL; caller decides freshness."""
         query = (
             "SELECT ip.price_empire, ip.price_updated_at FROM item_prices ip "
             "JOIN items i ON ip.item_id = i.id "
-            "WHERE i.market_hash_name=?"
+            "WHERE i.market_hash_name = $1"
         )
-        row = await self._execute(query, (market_hash_name,), fetch="one")
-        return tuple(row) if row else None
+        return await self._run(query, (market_hash_name,), fetch="one")
 
     async def update_items_prices(self, id: int, price_empire: float,
                                   price_float: float) -> None:
         query = (
             "UPDATE item_prices "
-            "SET price_empire=?, price_float=?, price_updated_at=SYSUTCDATETIME() "
-            "WHERE item_id=?"
+            "SET price_empire = $1, price_float = $2, "
+            "    price_updated_at = (now() at time zone 'utc') "
+            "WHERE item_id = $3"
         )
-        await self._execute(query, (price_empire, price_float, id), commit=True)
+        await self._run(query, (_num(price_empire), _num(price_float), id))
 
     async def add_seller(self, steamid: int, name: str, profile_url: str) -> None:
-        query = "EXEC AddSeller @steamid=?, @name=?, @profile_url=?"
-        await self._execute(query, (steamid, name, profile_url), commit=True)
+        # Was the AddSeller proc (insert-if-absent). ON CONFLICT keeps it idempotent.
+        query = (
+            "INSERT INTO sellers (steamid, name, profile_url) VALUES ($1, $2, $3) "
+            "ON CONFLICT (steamid) DO NOTHING"
+        )
+        await self._run(query, (steamid, name, profile_url))
 
     async def add_purchase_skin(self, asset_id: int, market_hash_name: str,
                                 purchase_price_empire: float, purchase_price_float: float,
-                                seller_id: int, trade_id: int, purchased_date: str) -> None:
+                                seller_id: int, empire_tradeoffer_id: int,
+                                steam_tradeoffer_id: int, purchased_date: str,
+                                empire_created_at: str | None,
+                                empire_confirmed_at: str | None) -> bool:
+        # Was the AddPurchasedSkin proc: resolve item_id by name and snapshot our
+        # valuation (price_empire/price_float) alongside what we paid. The record is
+        # DECOUPLED from the valuation: item_prices is LEFT-joined (so an unpriced
+        # item still records, valuation NULL) with a fallback to the latest
+        # item_price_history point (covers a price row that was cleared). The purchase
+        # is only lost if the item name isn't in `items` at all -> 0 rows inserted;
+        # the caller alerts on that. Returns True if a row was inserted.
+        #
+        # Ids: empire_tradeoffer_id = Empire's own tradeoffer id (dedup key, from the
+        # withdrawal object); steam_tradeoffer_id = the real Steam offer we accepted
+        # (taken from the accepted Steam offer, not Empire — a user could hand-make a
+        # Steam offer and poison Empire's copy). Timestamps are all naive UTC:
+        # purchased_date = acceptance time (now UTC), empire_created_at/_confirmed_at =
+        # Empire's created_at/updated_at (Empire serves these in UTC).
         query = (
-            "EXEC AddPurchasedSkin @asset_id=?, @market_hash_name=?, @purchase_price_empire=?, "
-            "@purchase_price_float=?, @seller_id=?, @trade_id=?, @purchased_date=?"
+            "INSERT INTO purchased_skins "
+            "  (asset_id, item_id, purchase_price_empire, price_empire, "
+            "   purchase_price_float, price_float, seller_id, empire_tradeoffer_id, "
+            "   steam_tradeoffer_id, purchased_date, empire_created_at, empire_confirmed_at) "
+            # ::text::timestamp keeps the date params text (asyncpg would otherwise infer
+            # timestamp from a bare ::timestamp cast and reject the 'Y-m-d H:M:S' str);
+            # a NULL param casts through to NULL. COALESCE prefers the live price, then
+            # the most recent history point, then NULL.
+            "SELECT $1, i.id, $2, COALESCE(ip.price_empire, hist.price_empire), "
+            "       $3, COALESCE(ip.price_float, hist.price_float), $4, $5, $6, "
+            "       $7::text::timestamp, $8::text::timestamp, $9::text::timestamp "
+            "FROM items i "
+            "LEFT JOIN item_prices ip ON ip.item_id = i.id "
+            "LEFT JOIN LATERAL ("
+            "    SELECT price_empire, price_float FROM item_price_history h "
+            "    WHERE h.item_id = i.id AND h.price_empire IS NOT NULL "
+            "    ORDER BY recorded_at DESC LIMIT 1"
+            ") hist ON true "
+            "WHERE i.market_hash_name = $10"
         )
-        await self._execute(
-            query,
-            (asset_id, market_hash_name, purchase_price_empire, purchase_price_float,
-             seller_id, trade_id, purchased_date),
-            commit=True)
+        status = await self._run(query, (
+            asset_id, _num(purchase_price_empire), _num(purchase_price_float),
+            seller_id, empire_tradeoffer_id, steam_tradeoffer_id, purchased_date,
+            empire_created_at, empire_confirmed_at, market_hash_name))
+        # asyncpg execute returns "INSERT <oid> <rows>"; 0 rows => item name unknown.
+        rows = int(status.rsplit(" ", 1)[-1]) if status else 0
+        return rows > 0
 
-    async def check_trade_id_exists(self, trade_id: int) -> bool:
-        query = "SELECT 1 FROM purchased_skins WHERE trade_id=?"
-        row = await self._execute(query, (trade_id,), fetch="one")
+    async def check_trade_id_exists(self, empire_tradeoffer_id: int) -> bool:
+        # Dedup guard before disputing, keyed on Empire's tradeoffer id — a stable id
+        # present on the withdrawal object whenever we check. Column was renamed from
+        # trade_id to empire_tradeoffer_id (same source/semantics).
+        query = "SELECT 1 FROM purchased_skins WHERE empire_tradeoffer_id = $1"
+        row = await self._run(query, (empire_tradeoffer_id,), fetch="one")
         return row is not None
