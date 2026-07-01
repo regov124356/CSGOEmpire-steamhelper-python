@@ -12,7 +12,8 @@ TradeBot owns the business logic and the long-running loops.
 import asyncio
 import random
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from logger import logger as _logger
 logger = _logger.prefixed("trade")
@@ -26,6 +27,10 @@ from csgoempire_client import CSGOEmpireClient, CSGOEmpireError, TradeStatus
 ACTIVE_WITHDRAWAL_STATUSES = (TradeStatus.SENT, TradeStatus.DISPUTED)
 # Dispute a withdrawal once it has less than this many seconds left to live.
 DISPUTE_THRESHOLD_SECONDS = 540
+# Empire's created_at is naive UTC; notifications show it in local time. zoneinfo
+# handles DST automatically (replaces a hardcoded +1h that was wrong every summer).
+# Needs the tzdata package on Windows (native runs) — it's in requirements.txt.
+LOCAL_TZ = ZoneInfo("Europe/Warsaw")
 
 
 class TradeBot:
@@ -47,7 +52,9 @@ class TradeBot:
 
     @staticmethod
     def current_date_str() -> str:
-        return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        # Naive UTC to match the DB's UTC convention (item_prices.price_updated_at and
+        # purchased_skins timestamps are all naive UTC). Was local time.
+        return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
     def from_empire_to_float_converter(self, price_empire: float) -> float:
         return round((price_empire * self.divider) / CSFLOAT_FEE, 2)
@@ -135,7 +142,8 @@ class TradeBot:
             expires_at = oe.get("metadata", {}).get("expires_at")
             oe_expires_soon = (expires_at is not None and
                                int(expires_at) - int(time.time()) < DISPUTE_THRESHOLD_SECONDS)
-            oe_created_at = oe.get("created_at")
+            oe_created_at = oe.get("created_at")      # Empire trade created (UTC)
+            oe_updated_at = oe.get("updated_at")      # Empire trade last update (UTC)
             oe_total_value = oe.get("total_value")
             oe_profile_url = oe.get("metadata", {}).get("partner", {}).get("profile_url")
             oe_steam_name = oe.get("metadata", {}).get("partner", {}).get("steam_name")
@@ -180,7 +188,10 @@ class TradeBot:
                                 asset_id=so_asset_id, market_name=oe_market_name,
                                 total_value=oe_total_value, seller_id=int(oe_steamid64),
                                 seller_name=oe_steam_name, profile_url=oe_profile_url,
-                                trade_id=oe_tradeoffer_id)
+                                empire_tradeoffer_id=oe_tradeoffer_id,
+                                steam_tradeoffer_id=int(so_tradeoffer_id),
+                                empire_created_at=oe_created_at,
+                                empire_confirmed_at=oe_updated_at)
                             offers_steam.remove(so)
 
                         break
@@ -209,29 +220,58 @@ class TradeBot:
             return False
 
     async def _record_purchase(self, asset_id, market_name, total_value, seller_id,
-                               seller_name, profile_url, trade_id) -> None:
+                               seller_name, profile_url, empire_tradeoffer_id,
+                               steam_tradeoffer_id, empire_created_at,
+                               empire_confirmed_at) -> None:
         """Persist the purchase. The Steam trade is already accepted at this point,
-        so a DB failure means an unrecorded buy -> alert via Telegram to fix by hand."""
+        so a DB failure means an unrecorded buy -> alert via Telegram to fix by hand.
+        empire_tradeoffer_id = Empire's tradeoffer id (dedup key); steam_tradeoffer_id
+        = the accepted Steam offer id; empire_created_at/_confirmed_at = Empire UTC
+        timestamps."""
         try:
             await self.db.add_seller(steamid=seller_id, name=seller_name, profile_url=profile_url)
-            await self.db.add_purchase_skin(
+            recorded = await self.db.add_purchase_skin(
                 asset_id=asset_id, market_hash_name=market_name,
                 purchase_price_empire=total_value,
                 purchase_price_float=self.from_empire_to_float_converter(float(total_value)),
-                seller_id=seller_id, trade_id=trade_id,
-                purchased_date=self.current_date_str())
+                seller_id=seller_id, empire_tradeoffer_id=empire_tradeoffer_id,
+                steam_tradeoffer_id=steam_tradeoffer_id,
+                purchased_date=self.current_date_str(),
+                empire_created_at=empire_created_at,
+                empire_confirmed_at=empire_confirmed_at)
         except Exception as db_err:
-            logger.error(f"[db] write failed for accepted trade {trade_id}: {db_err}")
-            try:
-                await self.telegram.send_message(
-                    f"⚠️ Trade accepted but NOT recorded in DB — add manually!\n\n"
-                    f"{market_name},\n"
-                    f"value: {total_value / 100},\n"
-                    f"seller: {seller_name} ({seller_id}),\n"
-                    f"trade_id: {trade_id},\n"
-                    f"profile url: {profile_url}")
-            except Exception as tg_err:
-                logger.error(f"[db] failed to alert about unrecorded trade {trade_id}: {tg_err}")
+            logger.error(f"[db] write failed for accepted trade {empire_tradeoffer_id}: {db_err}")
+            await self._alert_unrecorded(
+                market_name, total_value, seller_name, seller_id,
+                empire_tradeoffer_id, steam_tradeoffer_id, profile_url, reason=str(db_err))
+            return
+        if not recorded:
+            # No exception, but 0 rows inserted -> the item name isn't in `items`, so
+            # the buy would have vanished silently. Alert to add it by hand.
+            logger.error(f"[db] purchase of {market_name} not recorded — item not in "
+                         f"`items` (trade {empire_tradeoffer_id})")
+            await self._alert_unrecorded(
+                market_name, total_value, seller_name, seller_id,
+                empire_tradeoffer_id, steam_tradeoffer_id, profile_url,
+                reason="item not in `items` (0 rows inserted)")
+
+    async def _alert_unrecorded(self, market_name, total_value, seller_name, seller_id,
+                                empire_tradeoffer_id, steam_tradeoffer_id, profile_url,
+                                reason: str) -> None:
+        """Telegram alert for a buy that was accepted on Steam but not persisted, so
+        it can be added by hand. Fires on both a DB error and a silent 0-row insert."""
+        try:
+            await self.telegram.send_message(
+                f"⚠️ Trade accepted but NOT recorded in DB — add manually!\n\n"
+                f"reason: {reason}\n"
+                f"{market_name},\n"
+                f"value: {total_value / 100},\n"
+                f"seller: {seller_name} ({seller_id}),\n"
+                f"empire_tradeoffer_id: {empire_tradeoffer_id},\n"
+                f"steam_tradeoffer_id: {steam_tradeoffer_id},\n"
+                f"profile url: {profile_url}")
+        except Exception as tg_err:
+            logger.error(f"[db] failed to alert about unrecorded trade {empire_tradeoffer_id}: {tg_err}")
 
     async def _mark_received_safe(self, item_id, tradeoffer_id, empire_offer_id, market_name, steam_name, steamid64 ) -> None:
         # NOTE: Empire's dispute/received endpoints are passed item_id here (not
@@ -258,7 +298,10 @@ class TradeBot:
                          f"failed on CSGOEmpire: {err}")
             return
 
-        bought = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S") + timedelta(hours=1)
+        bought = (datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
+                  .replace(tzinfo=timezone.utc)
+                  .astimezone(LOCAL_TZ)
+                  .strftime("%Y-%m-%d %H:%M:%S"))
         message = (f"Withdraw disputed! \n\n"
                    f"{market_name},\n"
                    f"bought: {bought},\n"
