@@ -22,7 +22,10 @@ class Telegram:
             'text': message
         }
         try:
-            response = await asyncio.to_thread(requests.post, self.url, data=payload)
+            # Timeout so a hung Telegram never blocks the worker thread (and the
+            # awaiting dispute/alert path) indefinitely.
+            response = await asyncio.to_thread(
+                requests.post, self.url, data=payload, timeout=10)
 
             if response.status_code == 200:
                 logger.info("Message sent")
