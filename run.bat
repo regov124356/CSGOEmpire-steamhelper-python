@@ -50,9 +50,9 @@ REM     from .env (loaded via load_dotenv in main.py).
 set "DB_HOST=localhost"
 set "REDIS_HOST=localhost"
 
-echo [INFO] Launching app natively (isolated bidder)...
+echo [INFO] Launching app natively (TradeBot + isolated bidder)...
 echo.
-"%PY%" main.py --bidder
+"%PY%" main.py
 
 echo.
 echo [INFO] App exited. (postgres + redis containers keep running)
