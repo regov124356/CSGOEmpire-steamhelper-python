@@ -20,16 +20,16 @@ actions over bids over polling, and retries on 429 honouring Retry-After.
 
 import asyncio
 import heapq
-import math
 import re
 import time
-from collections import Counter, deque
+from collections import deque
 from enum import IntEnum
 from typing import Any, Optional
 
 import aiohttp
 
 from logger import logger
+from debug_trace import RequestRateProbe, JsonlTracer  # request-level debug probes
 
 DEFAULT_HOST = "csgoempire.io"
 
@@ -40,6 +40,16 @@ DEFAULT_HOST = "csgoempire.io"
 PRIORITY_HIGH = 0
 PRIORITY_BID = 1
 PRIORITY_NORMAL = 2
+PRIORITY_WARM = 3  # connection keep-alive pings — yield to everything
+
+# Connection warmer: bids are sparse, so without traffic the dedicated bid
+# connection goes idle and closes, making the next bid pay a full ~700ms TLS
+# handshake (the cold first-bid that loses races). The warmer pings a light
+# endpoint on the BID session during idle gaps so its connection stays hot and
+# the next auction bid reuses it. Lazy: a recent bid already warmed it, so skip.
+WARM_IDLE = 8.0    # ping only if no bid has gone out for this long (seconds)
+WARM_CHECK = 4.0   # how often the warmer wakes to check idleness (seconds)
+WARM_PATH = "/trading/automation/status"  # light, read-only, authenticated GET
 
 # Per-endpoint limits Empire enforces on top of the global limit (any 429 blocks
 # ALL endpoints for 60s, so we throttle preventively to avoid them).
@@ -47,16 +57,21 @@ PRIORITY_NORMAL = 2
 # Values are (max_requests, window_seconds) set just under Empire's documented
 # caps for headroom. Docs: github.com/OfficialCSGOEmpire/API-Docs.
 ENDPOINT_LIMITS: dict[str, tuple[int, float]] = {
-    "POST /trading/deposit/<id>/bid": (18, 10.0),  # doc 20/10 (success+fail)
-    "GET /trading/user/trades":       (2, 10.0),   # doc 3/10
+    "POST /trading/deposit/<id>/bid":      (18, 10.0),  # doc 20/10 (success+fail)
+    "GET /trading/user/trades":            (2, 10.0),   # doc 3/10
+    # Buy-now withdrawals (the buy-now sweep can fire several in a burst). Empire
+    # caps withdraw at 8/10s success, 2/10s FAILURE — the tight failure sub-limit
+    # is the real 429 risk, but a count-all bucket can't tell success from failure
+    # ahead of time, so we sit just under the success cap (7/10) and lean on the
+    # sweep's own early-stop (M1: stop on no-balance/seller-cap) to avoid failure
+    # bursts. A 429 here is account-wide, so throttling it protects every endpoint.
+    "POST /trading/deposit/<id>/withdraw": (7, 10.0),   # doc 8/10 success, 2/10 fail
 }
 # Only endpoints we actually call AND that Empire caps below the global limit get
 # a bucket. Omitted because currently unused (add back if wired up, using their
-# documented caps): create_deposit (POST /trading/deposit, 20/10),
-# create_withdrawal (POST /trading/deposit/<id>/withdraw, 8/10 success, 2/10
-# failure). Everything else we call (auctions, metadata, automation status/token,
-# mark-received, dispute) is documented as global-only, so the global limiter
-# covers it.
+# documented caps): create_deposit (POST /trading/deposit, 20/10). Everything else
+# we call (auctions, metadata, automation status/token, mark-received, dispute) is
+# documented as global-only, so the global limiter covers it.
 
 # Endpoints not listed fall back to the global limiter only (e.g. get_metadata,
 # get_active_auctions, mark_as_received, dispute_trade — documented as global).
@@ -90,6 +105,20 @@ class CSGOEmpireError(Exception):
         super().__init__(message)
         self.status = status
         self.payload = payload
+
+
+class _RateLimitBlocked(Exception):
+    """Internal: a fail-fast acquirer hit the limiter's hard block.
+
+    Raised by ``_RateLimiter.acquire(fail_fast=True)`` when the limiter is paused
+    by a prior 429 / quota-exhausted header. The caller (a time-sensitive bid)
+    bails immediately instead of queueing for the whole ~60s block and then firing
+    into a still-banned server — that queue-then-dump is what re-trips the limit.
+    """
+
+    def __init__(self, retry_after: float):
+        super().__init__(f"rate-limit hard block, ~{retry_after:.0f}s remaining")
+        self.retry_after = retry_after
 
 
 class _RateLimiter:
@@ -131,7 +160,14 @@ class _RateLimiter:
             return 0.0
         return self.window - (now - self._timestamps[0])
 
-    async def acquire(self, priority: int = PRIORITY_NORMAL) -> None:
+    async def acquire(self, priority: int = PRIORITY_NORMAL, *,
+                      fail_fast: bool = False) -> None:
+        # A fail-fast acquirer (time-sensitive bid) refuses to wait out a hard
+        # block: queueing ~60s and then dispatching the whole backlog at once is
+        # exactly what re-trips the server's rate limit. Saturation (window full
+        # but not blocked) still waits — those gaps are short.
+        if fail_fast and time.monotonic() < self._blocked_until:
+            raise _RateLimitBlocked(self._blocked_until - time.monotonic())
         fut = asyncio.get_running_loop().create_future()
         heapq.heappush(self._waiters, (priority, self._seq, fut))
         self._seq += 1
@@ -194,35 +230,99 @@ class CSGOEmpireClient:
             key: _RateLimiter(m, w) for key, (m, w) in ENDPOINT_LIMITS.items()
         }
         self._session: Optional[aiohttp.ClientSession] = None
-        # TEMP(429-bug): rolling log of outgoing requests to count the burst that
-        # trips a 429. Remove once the rate-limit cause is found.
-        self._dbg_calls: deque[tuple[float, str]] = deque()
+        # Dedicated session/pool for bids only. Polling and money actions never
+        # touch it, so its warm connection is always free when an auction bid
+        # fires — the first bid reuses it instead of paying a cold TLS handshake
+        # (which lost first-bid races). Kept hot by _warmer. _last_bid_activity
+        # tracks the last bid request so the warmer only pings when truly idle.
+        self._bid_session: Optional[aiohttp.ClientSession] = None
+        self._last_bid_activity: float = time.monotonic()
+        self._closing: bool = False
+        self._warmer_task: Optional[asyncio.Task] = None
+        # Request-level debug probes (see debug_trace.py). Disable via env
+        # DEBUG_TRACE_ENABLED=0. _rate_probe counts the burst that trips a 429;
+        # _tracer writes a per-request JSONL for offline analysis.
+        self._rate_probe = RequestRateProbe(window)
+        self._tracer = JsonlTracer()
 
     # ------------------------------------------------------------------ #
     # session lifecycle
     # ------------------------------------------------------------------ #
     async def __aenter__(self) -> "CSGOEmpireClient":
         self._ensure_session()
+        # Open + start warming the bid connection up front so the very first
+        # auction bid lands on a hot connection, not a cold one.
+        self._ensure_bid_session()
         return self
 
     async def __aexit__(self, *exc) -> None:
         await self.close()
 
+    def _new_session(self) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession(
+            timeout=self._timeout,
+            # Hold idle pooled connections far longer than aiohttp's 15s default
+            # so they survive the gaps between sparse requests.
+            connector=aiohttp.TCPConnector(keepalive_timeout=120,
+                                           enable_cleanup_closed=True),
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+        )
+
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=self._timeout,
-                headers={
-                    "Accept": "application/json",
-                    "Authorization": f"Bearer {self.api_key}",
-                },
-            )
+            self._session = self._new_session()
         return self._session
 
+    def _ensure_bid_session(self) -> aiohttp.ClientSession:
+        if self._bid_session is None or self._bid_session.closed:
+            self._bid_session = self._new_session()
+        self._ensure_warmer()
+        return self._bid_session
+
+    def _ensure_warmer(self) -> None:
+        if self._warmer_task is None or self._warmer_task.done():
+            self._warmer_task = asyncio.ensure_future(self._warmer())
+
+    async def _warmer(self) -> None:
+        # Establish the dedicated bid connection RIGHT NOW so the very first bid
+        # after startup lands on a hot connection instead of paying a cold TLS
+        # handshake (the startup spike seen in the isolated-bidder test).
+        try:
+            await self._request("GET", WARM_PATH, priority=PRIORITY_WARM, bid=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        # Then keep it hot during idle gaps. Lazy: a recent bid already warmed it,
+        # so skip. Guarded so one error can't strand the loop.
+        while not self._closing:
+            try:
+                await asyncio.sleep(WARM_CHECK)
+                if time.monotonic() - self._last_bid_activity >= WARM_IDLE:
+                    await self._request("GET", WARM_PATH,
+                                        priority=PRIORITY_WARM, bid=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass  # cold next bid is the only cost; never crash or spam
+
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-            self._session = None
+        self._closing = True
+        if self._warmer_task is not None:
+            self._warmer_task.cancel()
+            try:
+                await self._warmer_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._warmer_task = None
+        for attr in ("_session", "_bid_session"):
+            sess = getattr(self, attr)
+            if sess is not None and not sess.closed:
+                await sess.close()
+            setattr(self, attr, None)
 
     # ------------------------------------------------------------------ #
     # core request handling
@@ -282,55 +382,57 @@ class CSGOEmpireClient:
         /deposit/123/bid and /deposit/456/bid map to the same ENDPOINT_LIMITS key."""
         return f"{method} {re.sub(r'/\d+', '/<id>', path)}"
 
-    # TEMP(429-bug): request-rate instrumentation. Remove with self._dbg_calls,
-    # the _dbg_record() call in _request, and the _dbg_report_429() call in the
-    # 429 branch once the burst that trips the rate limit is identified.
-    def _dbg_endpoint(self, method: str, path: str) -> str:
-        return self._endpoint_key(method, path)
-
-    def _dbg_record(self, method: str, path: str) -> None:
-        now = time.monotonic()
-        self._dbg_calls.append((now, self._dbg_endpoint(method, path)))
-        cutoff = now - self._limiter.window
-        while self._dbg_calls and self._dbg_calls[0][0] < cutoff:
-            self._dbg_calls.popleft()
-
-    def _dbg_report_429(self, method: str, path: str) -> None:
-        now = time.monotonic()
-        cutoff = now - self._limiter.window
-        recent = [ep for ts, ep in self._dbg_calls if ts >= cutoff]
-        by_ep = Counter(recent).most_common()
-        breakdown = ", ".join(f"{ep}={n}" for ep, n in by_ep)
-        logger.warning(
-            f"[ratelimit-debug] 429 on {method} {path} — "
-            f"{len(recent)} requests this process in trailing "
-            f"{self._limiter.window:.0f}s | {breakdown}")
-
     async def _request(self, method: str, path: str, *,
                        params: Optional[dict] = None,
                        json: Optional[Any] = None,
                        fail_fast_429: bool = False,
-                       priority: int = PRIORITY_NORMAL) -> Any:
+                       priority: int = PRIORITY_NORMAL,
+                       bid: bool = False) -> Any:
         url = f"{self.base_url}{path}"
         params = self._clean_params(params)
-        session = self._ensure_session()
+        # Bids (and the warmer that keeps it hot) go out on the dedicated bid
+        # connection; everything else shares the general session.
+        session = self._ensure_bid_session() if bid else self._ensure_session()
         endpoint_limiter = self._endpoint_limiters.get(self._endpoint_key(method, path))
         attempt = 0
 
+        seq = self._tracer.next_seq()  # correlate retries of one call across traces
         while True:
+            queued_at = time.monotonic()  # TEMP(req-debug)
             # Acquire the tighter endpoint bucket first, then the global one, so a
             # request only takes a global slot once its endpoint slot is free.
-            if endpoint_limiter is not None:
-                await endpoint_limiter.acquire(priority)
-            await self._limiter.acquire(priority)
-            self._dbg_record(method, path)  # TEMP(429-bug)
+            try:
+                if endpoint_limiter is not None:
+                    await endpoint_limiter.acquire(priority, fail_fast=fail_fast_429)
+                await self._limiter.acquire(priority, fail_fast=fail_fast_429)
+            except _RateLimitBlocked as blocked:
+                # Limiter is hard-blocked by an earlier 429; a fail_fast caller
+                # bails now rather than queueing into the backlog dump. Surface it
+                # as a 429 so callers handle it identically to a server rate limit.
+                logger.debug(f"[ratelimit] {method} {path} short-circuited — "
+                             f"hard-blocked ~{blocked.retry_after:.0f}s")
+                raise CSGOEmpireError(
+                    f"Rate limited on {method} {path}", status=429)
+            self._rate_probe.record(self._endpoint_key(method, path))
+            sent_at = time.monotonic()  # TEMP(req-debug)
+            if bid:
+                # Mark bid-connection activity so the warmer only pings when the
+                # dedicated bid connection has actually gone idle.
+                self._last_bid_activity = sent_at
+            wait_ms = round((sent_at - queued_at) * 1000)  # TEMP(req-debug)
             try:
                 async with session.request(method, url, params=params,
                                            json=json) as resp:
+                    http_ms = round((time.monotonic() - sent_at) * 1000)  # TEMP(req-debug)
                     self._note_rate_headers(resp.headers)
 
                     if resp.status == 429:
-                        self._dbg_report_429(method, path)  # TEMP(429-bug)
+                        self._rate_probe.report_429(method, path)
+                        self._tracer.trace({
+                            "seq": seq, "attempt": attempt, "method": method,
+                            "path": path, "params": params, "body_sent": json,
+                            "status": 429, "outcome": "429",
+                            "wait_ms": wait_ms, "http_ms": http_ms})
                         wait = self._retry_after(resp.headers, 60.0)
                         self._limiter.block_for(wait)
                         # Time-sensitive callers (bids) raise immediately rather
@@ -344,8 +446,13 @@ class CSGOEmpireClient:
                         continue
 
                     if resp.status >= 500:
+                        text = await resp.text()
+                        self._tracer.trace({
+                            "seq": seq, "attempt": attempt, "method": method,
+                            "path": path, "params": params, "body_sent": json,
+                            "status": resp.status, "outcome": "5xx",
+                            "body": text, "wait_ms": wait_ms, "http_ms": http_ms})
                         if attempt >= self.max_retries:
-                            text = await resp.text()
                             raise CSGOEmpireError(
                                 f"Server error {resp.status} on {method} {path}",
                                 status=resp.status, payload=text)
@@ -354,6 +461,12 @@ class CSGOEmpireClient:
                         continue
 
                     data = await self._parse(resp)
+                    self._tracer.trace({
+                        "seq": seq, "attempt": attempt, "method": method,
+                        "path": path, "params": params, "body_sent": json,
+                        "status": resp.status,
+                        "outcome": "http_error" if resp.status >= 400 else "ok",
+                        "body": data, "wait_ms": wait_ms, "http_ms": http_ms})
                     if resp.status >= 400:
                         raise CSGOEmpireError(
                             f"HTTP {resp.status} on {method} {path}",
@@ -361,6 +474,11 @@ class CSGOEmpireClient:
                     return data
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                self._tracer.trace({
+                    "seq": seq, "attempt": attempt, "method": method,
+                    "path": path, "params": params, "body_sent": json,
+                    "outcome": "neterr", "error": str(err), "wait_ms": wait_ms,
+                    "http_ms": round((time.monotonic() - sent_at) * 1000)})
                 if attempt >= self.max_retries:
                     raise CSGOEmpireError(
                         f"Network error on {method} {path}: {err}") from err
@@ -390,9 +508,15 @@ class CSGOEmpireClient:
     def min_next_bid(previous_bid: int) -> int:
         """
         Minimum valid next bid in coincents: exactly 1% above the previous bid,
-        minimum increment of 1 coincent, rounded half away from zero.
+        minimum increment of 1 coincent, rounded to the nearest integer with
+        ties going half away from zero.
+
+        Uses pure integer arithmetic: ``(previous_bid + 50) // 100`` is exact
+        round-half-up, which equals half-away-from-zero for the non-negative
+        bids we deal with. This removes any dependence on float behaviour at the
+        half-coincent boundary (where p % 100 == 50).
         """
-        increment = max(1, math.floor(previous_bid * 0.01 + 0.5))
+        increment = max(1, (previous_bid + 50) // 100)
         return previous_bid + increment
 
     # ------------------------------------------------------------------ #
@@ -513,11 +637,14 @@ class CSGOEmpireClient:
 
         Bids run at PRIORITY_BID: they jump ahead of background polling but yield
         to TradeBot's money actions when the shared rate-limit window is saturated.
+
+        bid=True routes this onto the dedicated, kept-warm bid connection so the
+        first bid of an auction doesn't pay a cold TLS handshake.
         """
         return await self._request(
             "POST", f"/trading/deposit/{deposit_id}/bid",
             json={"bid_value": bid_value}, fail_fast_429=fail_fast_429,
-            priority=PRIORITY_BID)
+            priority=PRIORITY_BID, bid=True)
 
     async def get_depositor_stats(self, deposit_id: int) -> Any:
         """GET /trading/deposit/{deposit_id}/stats"""
@@ -566,7 +693,7 @@ class CSGOEmpireClient:
         invalid: "yes" (default) filters out invalid items.
         """
         return await self._request("GET", "/trading/user/inventory",
-                                   json={"invalid": invalid})
+                                   params={"invalid": invalid})
 
     # ------------------------------------------------------------------ #
     # block list

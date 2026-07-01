@@ -22,7 +22,7 @@ import socketio
 
 from logger import logger as _logger
 logger = _logger.prefixed("bidder")
-from db import DB
+from price_cache import PriceCache
 from csgoempire_client import CSGOEmpireClient, CSGOEmpireError
 
 # Websocket lives on a different host than the REST API.
@@ -40,6 +40,32 @@ RECONNECT_DELAY = 5
 INIT_RETRY_DELAY = 180
 # Cap on retries while Empire reports "one trade at a time" (1s apart).
 MAX_ONE_TRADE_RETRIES = 10
+# A live Empire auction runs this long; used as the fallback auction-end when an
+# event carries no auction_ends_at.
+AUCTION_DURATION = 180
+# Buy-now fallback: an auction we couldn't bid on (seller cap or rate-limit) may
+# expire unsold and land on buy-now. After the auction would have ended (plus a
+# buffer for server lag) we sweep the marketplace for any standing buy-now listing
+# of that skin below our valuation and buy it. BUYNOW_SCAN_BUFFER is that lag
+# margin; _buynow_sweeper polls the watched skins every BUYNOW_SWEEP_INTERVAL.
+BUYNOW_SCAN_BUFFER = 30
+BUYNOW_SWEEP_INTERVAL = 15
+# If a buy-now sweep is blocked by the per-seller cap, we stop the sweep (the
+# remaining cheapest listings are likely the same capped seller's stack) and
+# re-arm the skin to retry on the next freed seller slot. The re-arm clock starts
+# at the first cap and isn't refreshed, so retries are bounded to this age.
+BUYNOW_RETRY_MAX_AGE = 60 * 60
+# Trade statuses that end a trade with a seller and so free one of the 5 active-
+# trade slots, used to retry a cap-blocked buy-now sweep: completed/received (6),
+# declined (7), cancelled (8), timed out (9), credited/refunded (10), completed-
+# but-reversible i.e. received (13), trade-reversed (14), timed-out-but-reversible
+# (15). NOT freed — still active/open: 0-4, SENT (5 = "delivered but unconfirmed",
+# item on its way but not received), DISPUTED (11), ERROR (-1, ambiguous). Over-
+# triggering is safe (the retry sweep re-checks the cap).
+TRADE_SLOT_FREED_STATUSES = (6, 7, 8, 9, 10, 13, 14, 15)
+# Market scan page size: the marketplace browse used both by the first-fresh-price
+# sweep and the deferred buy-now sweep above.
+MARKET_SCAN_PER_PAGE = 100
 # CSGOEmpire's websocket pushes no balance event, so balance is cached from
 # metadata and only refetched at most once per this window (coalesces the burst
 # of trade_status events that all signal the same balance change).
@@ -51,24 +77,86 @@ ERR_NO_BALANCE = ("You don't have enough coins to do that!",
                   "You don't have enough balance to do that!")
 ERR_OUTBID = ("This item has already been bid on for a higher amount",
               "This offer was already placed by someone else!")
+# Per-seller cap: we already hold 5 active trades with this seller, so the bid is
+# refused. The skin is registered for a deferred buy-now sweep (see _watch_for_buynow).
+ERR_SELLER_CAP = "You've reached the limit of active trades with this seller"
+# Server's way of saying we're already winning this auction — terminal success,
+# not an error: there is nothing to escalate.
+ERR_ALREADY_HIGHEST = "Your current offer is already the highest one!"
 
 
 class BidResult(Enum):
     SUCCESS = 1
     FAILED = 0
     NO_BALANCE = 2
+    SELLER_CAP = 3
+    RATE_LIMITED = 4
+
+
+class BuyResult(Enum):
+    """Outcome of a single buy-now withdraw, so a market sweep can both react
+    (cap -> early-stop + re-arm; no-balance -> early-stop, no re-arm) and report
+    counts (bought vs ignored)."""
+    BOUGHT = 1
+    CAPPED = 2
+    FAILED = 3
+    NO_BALANCE = 4
 
 
 class BiddingBot:
-    def __init__(self, empire: CSGOEmpireClient, db: DB):
+    def __init__(self, empire: CSGOEmpireClient, cache: PriceCache):
         self.empire = empire
-        self.db = db
-        self._sio = socketio.AsyncClient(ssl_verify=False, reconnection=False)
+        # In-memory price mirror written by PriceService; read on every auction
+        # event instead of hitting the DB on the bidding hot path.
+        self.cache = cache
+        # React to a skin's first fresh price by sweeping the market for buy-now
+        # deals already below our valuation (see _on_price_set). The listener runs
+        # on whichever task feeds the cache — PriceService in-process or the Redis
+        # subscriber out-of-process — so it works the same in both deployments.
+        self.cache.set_listener(self._on_price_set)
+        # Skins already market-scanned this run, so we sweep each only once.
+        self._market_scanned: set[str] = set()
+        # Skins with a market sweep in flight right now, to coalesce the three
+        # scan triggers (first-price, deferred sweeper, slot-free retry) that can
+        # fire for one name near-simultaneously — see _scan_market_deal.
+        self._scanning: set[str] = set()
+        # Strong refs to in-flight scan tasks so they aren't garbage-collected.
+        self._bg_tasks: set[asyncio.Task] = set()
+        # handle_sigint=False: don't let socketio reinstall a SIGINT handler on
+        # connect. In the isolated bidder process bidder_main.py sets SIG_IGN and
+        # the parent drives shutdown via stop_event; socketio's handler would
+        # override that and raise KeyboardInterrupt mid-shutdown, aborting the
+        # graceful disconnect and leaking the aiohttp session.
+        self._sio = socketio.AsyncClient(ssl_verify=False, reconnection=False,
+                                         handle_sigint=False)
         self._auctions_lock = asyncio.Lock()
         # Empire processes one trade at a time, so serialise our bids instead of
         # firing them concurrently and fighting "one trade at a time" errors.
         self._bid_lock = asyncio.Lock()
         self._active_auctions: dict[int, str] = {}  # auction id -> market_name
+        # Our last successfully-placed bid per auction. The websocket can deliver
+        # a stale auction_update (old state, from before our bid landed) whose
+        # highest_bidder isn't us, which would slip past the bidder-id check and
+        # make us re-bid against our own winning bid. Guarding on this stops that
+        # self-escalation while still reacting to genuine higher competitors.
+        self._my_bids: dict[int, int] = {}  # auction id -> our last placed bid
+        # Items with an in-flight bid chain. A single _place_bid already escalates
+        # to the current highest via the server's next_bid, so concurrent
+        # auction_update events for the same item (the websocket delivers several
+        # per batch) are redundant — bidding on them in parallel storms the bid
+        # endpoint into a 429 and bids us against ourselves. Coalesce to one chain.
+        self._bidding_items: set[int] = set()
+        # Skins we couldn't bid on (seller cap or rate-limit), keyed by market_name
+        # -> deadline ts (auction end + buffer). Once the deadline passes,
+        # _buynow_sweeper sweeps the marketplace for any buy-now listing of that
+        # skin below our valuation and buys it. A lock serialises buying so two
+        # scans can't double-spend.
+        self._buynow_watch: dict[str, float] = {}
+        # Skins whose buy-now sweep got blocked by the per-seller cap, keyed by
+        # market_name -> expiry ts. Retried by _retry_buynow on the next freed
+        # seller slot until bought, gone, or expired (BUYNOW_RETRY_MAX_AGE).
+        self._buynow_retry: dict[str, float] = {}
+        self._buynow_lock = asyncio.Lock()
         self._meta: dict | None = None
         self._balance: int = 0          # cached, coins*100
         self._last_refresh: float = 0.0  # monotonic time of last metadata fetch
@@ -83,19 +171,23 @@ class BiddingBot:
     # lifecycle
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
-        while not self._stopping:
-            try:
-                await self._connect_and_wait()
-            except Exception as e:
+        sweeper = asyncio.create_task(self._buynow_sweeper())
+        try:
+            while not self._stopping:
+                try:
+                    await self._connect_and_wait()
+                except Exception as e:
+                    if self._stopping:
+                        break
+                    logger.error(f"[ws] init failed: {e}")
+                    await asyncio.sleep(INIT_RETRY_DELAY)
+                    continue
                 if self._stopping:
                     break
-                logger.error(f"[ws] init failed: {e}")
-                await asyncio.sleep(INIT_RETRY_DELAY)
-                continue
-            if self._stopping:
-                break
-            logger.info(f"[ws] disconnected — reconnecting in {RECONNECT_DELAY}s")
-            await asyncio.sleep(RECONNECT_DELAY)
+                logger.info(f"[ws] disconnected — reconnecting in {RECONNECT_DELAY}s")
+                await asyncio.sleep(RECONNECT_DELAY)
+        finally:
+            sweeper.cancel()
         logger.info("[ws] bidder stopped")
 
     async def stop(self) -> None:
@@ -185,7 +277,7 @@ class BiddingBot:
         if item_id is None or market_name is None or market_value is None:
             return
 
-        bid_max = await self._fresh_bid_max(market_name)
+        bid_max = self._fresh_bid_max(market_name)
         if bid_max is None:
             return
         if bid_max < market_value:
@@ -195,13 +287,29 @@ class BiddingBot:
         if market_value > self._balance:
             return
 
-        logger.info(f"[auction] {item_id} {market_name} — "
-                    f"market {market_value / 100:.2f} C / max {bid_max / 100:.2f} C")
-        result = await self._place_bid(item_id, int(market_value), bid_max)
-        if result is BidResult.SUCCESS:
-            await self._get_active_auctions()
-        elif result is BidResult.NO_BALANCE:
-            await self._refresh_user_and_filters()
+        # Coalesce: skip if a bid chain for this item is already in flight.
+        if item_id in self._bidding_items:
+            return
+        self._bidding_items.add(item_id)
+        try:
+            logger.info(f"[auction] {item_id} {market_name} — "
+                        f"market {market_value / 100:.2f} C / max {bid_max / 100:.2f} C")
+            result = await self._place_bid(item_id, int(market_value), bid_max)
+            if result is BidResult.SUCCESS:
+                await self._get_active_auctions()
+            elif result is BidResult.NO_BALANCE:
+                await self._refresh_user_and_filters()
+            elif result in (BidResult.SELLER_CAP, BidResult.RATE_LIMITED):
+                # Couldn't bid (seller cap or rate-limit). If this skin's auctions
+                # expire unsold they land on buy-now, so register the name for a
+                # deferred market sweep once the auction would have ended. (Only here,
+                # not on the contested auction_update path — a contested auction is
+                # won and never falls to buy-now.)
+                self._watch_for_buynow(market_name, item.get("auction_ends_at"))
+                logger.info(f"[market] {market_name} — will sweep buy-now after "
+                            f"auction ends (couldn't bid)")
+        finally:
+            self._bidding_items.discard(item_id)
 
     async def _on_auction_update(self, items) -> None:
         await asyncio.gather(*(self._consider_auction_update(i) for i in items))
@@ -216,7 +324,14 @@ class BiddingBot:
         if not market_name or item.get("auction_highest_bidder") == self._user["id"]:
             return
 
-        bid_max = await self._fresh_bid_max(market_name)
+        # Stale-event guard: if the event's highest bid is at or below our own
+        # last placed bid, we're still winning and this is an out-of-date update —
+        # bidding now would only raise our own price. (The bidder-id check above
+        # misses this because a stale event carries the pre-bid highest_bidder.)
+        if highest <= self._my_bids.get(item_id, 0):
+            return
+
+        bid_max = self._fresh_bid_max(market_name)
         if bid_max is None:
             return
 
@@ -230,14 +345,29 @@ class BiddingBot:
         if bid > self._balance:
             return
 
-        logger.info(f"[outbid] {item_id} {market_name}: {highest / 100:.2f} -> {bid / 100:.2f} C")
-        # bid_max=0: the exact bid is already capped above, so disable escalation.
-        result = await self._place_bid(item_id, bid, bid_max=0)
-        if result is BidResult.NO_BALANCE:
-            await self._refresh_user_and_filters()
+        # Coalesce: a single in-flight chain already escalates this item to the
+        # live highest via next_bid, so drop concurrent updates for it.
+        if item_id in self._bidding_items:
+            return
+        self._bidding_items.add(item_id)
+        try:
+            logger.info(f"[outbid] {item_id} {market_name}: {highest / 100:.2f} -> {bid / 100:.2f} C")
+            # Pass the real bid_max so _place_bid can immediately escalate when the
+            # server rejects with a higher next_bid — avoids a full socket-event
+            # round-trip per outbid step in fast-moving auctions.
+            result = await self._place_bid(item_id, bid, bid_max=bid_max)
+            if result is BidResult.NO_BALANCE:
+                await self._refresh_user_and_filters()
+            # No buy-now watch here: an auction_update only fires when someone else
+            # is the highest bidder, so this auction is contested — it'll be won and
+            # never falls through to buy-now. Registering it would be pointless (and
+            # spams the watch on every outbid). Only _consider_new_item watches.
+        finally:
+            self._bidding_items.discard(item_id)
 
     async def _on_trade_status(self, items) -> None:
         needs_refresh = False
+        freed_slot = False
         for item in items:
             data = item.get("data") or {}
             status = data.get("status")
@@ -248,6 +378,8 @@ class BiddingBot:
 
             if item.get("type") != "withdrawal":
                 continue
+            if status in TRADE_SLOT_FREED_STATUSES:
+                freed_slot = True
             if status == 5:
                 partner = data.get("metadata", {}).get("partner", {})
                 logger.info(f"[recv] {market_name} {data.get('total_value', 0) / 100:.2f} C "
@@ -258,8 +390,193 @@ class BiddingBot:
             if status in (4, 8, 9, 10, 11):
                 needs_refresh = True
 
-        if needs_refresh:
+        # Refresh balance on balance-changing states, and also whenever a slot
+        # freed so a retry sweep sees current coins before spending.
+        if needs_refresh or freed_slot:
             await self._refresh_user_and_filters()
+        if freed_slot:
+            # A finished trade freed a seller slot — retry any buy-now sweep that a
+            # per-seller cap blocked (the freed seller may be the one we needed).
+            await self._retry_buynow()
+
+    # ------------------------------------------------------------------ #
+    # buy-now fallback (skins we couldn't bid on -> deferred market sweep)
+    # ------------------------------------------------------------------ #
+    def _watch_for_buynow(self, market_name: str | None, auction_ends_at) -> None:
+        """Register a skin we couldn't bid on (seller cap or rate-limit) for a
+        deferred market sweep. The deadline is the auction's end plus a buffer for
+        server lag; a later reject for the same skin pushes the deadline out so the
+        last auction is covered too. _buynow_sweeper fires the scan past it."""
+        if not market_name:
+            return
+        end = auction_ends_at or (time.time() + AUCTION_DURATION)
+        deadline = end + BUYNOW_SCAN_BUFFER
+        prev = self._buynow_watch.get(market_name)
+        if prev is None or deadline > prev:
+            self._buynow_watch[market_name] = deadline
+
+    async def _buynow_sweeper(self) -> None:
+        """Background loop: once a watched skin's deadline passes, sweep the market
+        for any buy-now listing of it below our valuation and buy it (see
+        _scan_market_deal). Cancelled on shutdown."""
+        try:
+            while True:
+                await asyncio.sleep(BUYNOW_SWEEP_INTERVAL)
+                now = time.time()
+                due = [name for name, dl in self._buynow_watch.items()
+                       if now >= dl]
+                for name in due:
+                    self._buynow_watch.pop(name, None)
+                    await self._scan_market_deal(name)
+        except asyncio.CancelledError:
+            pass
+
+    async def _retry_buynow(self) -> None:
+        """Retry buy-now sweeps that a per-seller cap blocked, on a freed seller
+        slot. Drops re-arms past their max age first; the freed seller may not be
+        the one we needed, so a still-capped retry just re-arms (bounded by age)."""
+        if not self._buynow_retry:
+            return
+        now = time.time()
+        for name, exp in list(self._buynow_retry.items()):
+            if now >= exp:
+                self._buynow_retry.pop(name, None)
+        for name in list(self._buynow_retry.keys()):
+            await self._scan_market_deal(name)
+
+    async def _buy_now(self, item_id: int, market_name: str,
+                       price: int) -> BuyResult:
+        """Buy a marketplace listing outright by id at ``price`` coincents. Returns
+        CAPPED if blocked by the per-seller cap (caller stops the sweep and re-arms
+        the skin), NO_BALANCE if we ran out of coins (caller stops the sweep — the
+        remaining listings are pricier, so they're unaffordable too — but does NOT
+        re-arm), BOUGHT on success, FAILED otherwise (gone, price moved).
+        create_withdrawal rejects an unavailable item itself, so no pre-check is
+        needed. Caller must hold _buynow_lock."""
+        try:
+            await self.empire.create_withdrawal(item_id, int(price))
+            logger.info(f"[buynow] bought {item_id} {market_name} @ "
+                        f"{price / 100:.2f} C")
+            await self._refresh_user_and_filters()
+            return BuyResult.BOUGHT
+        except CSGOEmpireError as err:
+            payload = err.payload if isinstance(err.payload, dict) else {}
+            msg = payload.get("message", "")
+            if ERR_SELLER_CAP in msg:
+                logger.info(f"[buynow] {item_id} {market_name} seller-capped — "
+                            f"stopping sweep, retry on freed slot")
+                return BuyResult.CAPPED
+            if any(m in msg for m in ERR_NO_BALANCE):
+                # Out of coins. The sweep buys cheapest-first, so every remaining
+                # listing is pricier and just as unaffordable — stop now instead of
+                # firing a burst of doomed withdraw POSTs (which only feed 429s).
+                logger.info(f"[buynow] {item_id} {market_name} not enough balance "
+                            f"— stopping sweep")
+                return BuyResult.NO_BALANCE
+            logger.info(f"[buynow] {item_id} {market_name} not bought — "
+                        f"{msg or err}")
+            return BuyResult.FAILED
+
+    # ------------------------------------------------------------------ #
+    # market deal scan (standing buy-now listings below our valuation)
+    # ------------------------------------------------------------------ #
+    def _on_price_set(self, market_name: str, price_empire: int,
+                      updated_at) -> None:
+        """PriceCache listener: on a skin's first fresh price this run, kick off a
+        one-off market sweep for buy-now deals already below our valuation. Sync
+        (runs on the writer's task) so it only schedules the async scan."""
+        if market_name in self._market_scanned:
+            return
+        self._market_scanned.add(market_name)
+        task = asyncio.create_task(self._scan_market_deal(market_name))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _scan_market_deal(self, market_name: str) -> None:
+        """Coalescing wrapper: skip if a sweep for this skin is already in flight.
+        The three callers (first-price _on_price_set, deferred _buynow_sweeper,
+        slot-free _retry_buynow) can fire for one name at nearly the same time;
+        without this, both would get_listed_items then fight over the same listings,
+        the loser wasting withdraw POSTs on items the winner already bought."""
+        if market_name in self._scanning:
+            return
+        self._scanning.add(market_name)
+        try:
+            await self._scan_market_deal_impl(market_name)
+        finally:
+            self._scanning.discard(market_name)
+
+    async def _scan_market_deal_impl(self, market_name: str) -> None:
+        """Buy every standing buy-now listing of ``market_name`` priced below our
+        valuation. Catches deals that already existed when the bot started — the
+        auction stream only pushes new auctions, never standing buy-now listings."""
+        if self._balance < MIN_BALANCE:
+            logger.info(f"[market] {market_name} skipped — balance too low "
+                        f"({self._balance / 100:.2f} C)")
+            return
+        bid_max = self._fresh_bid_max(market_name)
+        if bid_max is None:
+            logger.info(f"[market] {market_name} skipped — no fresh price")
+            return
+        try:
+            resp = await self.empire.get_listed_items(
+                per_page=MARKET_SCAN_PER_PAGE, page=1, search=market_name,
+                auction=False, price_max=bid_max)
+        except CSGOEmpireError as err:
+            logger.error(f"[market] {market_name} scan failed: {err}")
+            return
+
+        now = time.time()
+        deals = [it for it in (resp.get("data") or [])
+                 if it.get("id") is not None
+                 and it.get("market_name") == market_name
+                 and it.get("market_value") is not None
+                 and it["market_value"] < bid_max
+                 and not it.get("auction_number_of_bids")
+                 and not (it.get("auction_ends_at") and it["auction_ends_at"] > now)]
+        if not deals:
+            # Nothing standing — disarm any re-arm waiting on this skin (it's gone).
+            self._buynow_retry.pop(market_name, None)
+            logger.info(f"[market] {market_name} scanned — 0 deals "
+                        f"(< {bid_max / 100:.2f} C)")
+            return
+        deals.sort(key=lambda it: it["market_value"])
+        # Serialise concurrent sweeps so we never double-spend; buy cheapest first.
+        # A seller-cap (or running out of coins) stops the sweep: the remaining
+        # cheapest listings are likely the same capped seller's stack, so we don't
+        # waste withdraw POSTs on them — a cap re-arms the skin to retry on a freed
+        # slot (over-balance just waits for coins, no re-arm).
+        bought = 0
+        stopped = None
+        async with self._buynow_lock:
+            for it in deals:
+                if it["market_value"] > self._balance:
+                    stopped = "low balance"
+                    break
+                result = await self._buy_now(int(it["id"]), market_name,
+                                             int(it["market_value"]))
+                if result is BuyResult.BOUGHT:
+                    bought += 1
+                elif result is BuyResult.CAPPED:
+                    stopped = "seller-cap"
+                    self._buynow_retry.setdefault(
+                        market_name, time.time() + BUYNOW_RETRY_MAX_AGE)
+                    break
+                elif result is BuyResult.NO_BALANCE:
+                    # Server confirmed we're out of coins (the local balance guard
+                    # above can read stale-high within BALANCE_TTL). Stop, but don't
+                    # re-arm: an armed name already waits for coins on a freed slot;
+                    # a fresh one is intentionally forgotten.
+                    stopped = "low balance"
+                    break
+        if stopped is None:
+            # Reached the end with no cap/balance block — disarm any re-arm.
+            self._buynow_retry.pop(market_name, None)
+        summary = (f"[market] {market_name} scanned — bought {bought}, ignored "
+                   f"{len(deals) - bought} of {len(deals)} (< {bid_max / 100:.2f} C)")
+        if stopped:
+            summary += f" [stopped: {stopped}]"
+        logger.info(summary)
 
     # ------------------------------------------------------------------ #
     # bidding
@@ -269,10 +586,17 @@ class BiddingBot:
         bid lock so only one bid is in flight at a time (Empire requirement)."""
         async with self._bid_lock:
             one_trade_retries = 0
+            # A competing bid (ERR_OUTBID) means the auction is contested: it'll be
+            # won and never falls through to buy-now, so a cap/rate-limit bail on a
+            # contested auction must NOT register a buy-now watch.
+            saw_competitor = False
             while True:
                 try:
                     await self.empire.place_bid(item_id, bid_value, fail_fast_429=True)
                     logger.info(f"[bid] {item_id} placed {bid_value / 100:.2f} C")
+                    # Remember our winning bid so a stale auction_update can't make
+                    # us re-bid against ourselves (see _consider_auction_update).
+                    self._my_bids[item_id] = bid_value
                     return BidResult.SUCCESS
                 except CSGOEmpireError as err:
                     payload = err.payload if isinstance(err.payload, dict) else {}
@@ -282,7 +606,27 @@ class BiddingBot:
                         logger.error(f"[bid] {item_id} failed — server error")
                         return BidResult.FAILED
 
-                    logger.error(f"[bid] {item_id} rejected — {message or err}")
+                    if err.status == 429:
+                        # Rate-limited (server 429 or our own fail_fast bail). Only
+                        # worth a buy-now watch if the auction wasn't contested.
+                        if saw_competitor:
+                            logger.info(f"[bid] {item_id} rate-limited (contested) "
+                                        f"— leaving it")
+                            return BidResult.FAILED
+                        # Neutral log: whether this actually leads to a buy-now watch
+                        # is the caller's call (only _consider_new_item watches; a
+                        # contested auction_update discards this result). Don't claim
+                        # "watching market" here or the log lies on the outbid path.
+                        logger.info(f"[bid] {item_id} rate-limited")
+                        return BidResult.RATE_LIMITED
+
+                    if message == ERR_ALREADY_HIGHEST:
+                        # We already hold the top bid; nothing to escalate. Treat
+                        # as success and remember it so stale updates don't retry.
+                        logger.info(f"[bid] {item_id} already highest — done")
+                        self._my_bids[item_id] = max(
+                            self._my_bids.get(item_id, 0), bid_value)
+                        return BidResult.SUCCESS
 
                     if message == ERR_ONE_TRADE:
                         one_trade_retries += 1
@@ -293,16 +637,36 @@ class BiddingBot:
                         continue
 
                     if any(m in message for m in ERR_OUTBID):
+                        # Being outbid is the normal rhythm of a live auction, not
+                        # an error: log it as a plain outbid and climb one tick.
+                        saw_competitor = True
                         next_bid = payload.get("data", {}).get("next_bid")
                         if next_bid is not None and int(next_bid) <= bid_max:
                             bid_value = int(next_bid)
-                            logger.info(f"[bid] {item_id} re-bidding at {bid_value / 100:.2f} C")
+                            logger.info(f"[outbid] {item_id} outbid — re-bidding at "
+                                        f"{bid_value / 100:.2f} C")
                             continue
+                        # Competitor pushed past our max valuation; we walk away.
+                        logger.info(f"[outbid] {item_id} outbid above our max — leaving it")
                         return BidResult.FAILED
 
                     if any(m in message for m in ERR_NO_BALANCE):
+                        logger.info(f"[bid] {item_id} not enough balance to bid")
                         return BidResult.NO_BALANCE
 
+                    if ERR_SELLER_CAP in message:
+                        # 5-trade cap with this seller. Worth a buy-now watch only if
+                        # the auction wasn't contested (a contested one is won, never
+                        # buy-now).
+                        if saw_competitor:
+                            logger.info(f"[bid] {item_id} seller trade cap "
+                                        f"(contested) — leaving it")
+                            return BidResult.FAILED
+                        logger.info(f"[bid] {item_id} seller trade cap")
+                        return BidResult.SELLER_CAP
+
+                    # Anything we don't specifically handle is genuinely unexpected.
+                    logger.error(f"[bid] {item_id} rejected — {message or err}")
                     return BidResult.FAILED
 
     async def _get_active_auctions(self) -> None:
@@ -314,6 +678,10 @@ class BiddingBot:
         auctions = resp.get("active_auctions") or []
         async with self._auctions_lock:
             self._active_auctions = {a["id"]: a["market_name"] for a in auctions}
+        # Drop remembered bids for auctions that have ended, so _my_bids tracks
+        # only live auctions and doesn't grow unbounded over a long session.
+        self._my_bids = {i: b for i, b in self._my_bids.items()
+                         if i in self._active_auctions}
         if not auctions:
             logger.info("[auction] none active")
 
@@ -321,11 +689,11 @@ class BiddingBot:
         async with self._auctions_lock:
             return self._active_auctions.get(item_id)
 
-    async def _fresh_bid_max(self, market_name: str) -> int | None:
+    def _fresh_bid_max(self, market_name: str) -> int | None:
         """Our max bid for an item, or None if it isn't priced or the price is
         stale. A stale/NULL price_updated_at means PriceService isn't keeping up,
         so we refuse to bid on a valuation we can't trust."""
-        row = await self.db.get_item_price(market_name)
+        row = self.cache.get(market_name)
         if row is None:
             return None
         price, updated_at = row
