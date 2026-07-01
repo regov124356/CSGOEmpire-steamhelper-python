@@ -1,0 +1,18 @@
+# Secrets + runtime state: provided as mounted volumes, never baked into the image.
+config.json
+secrets/
+logs/
+
+# Local env / tooling
+.venv/
+.vscode/
+.git/
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Native-run launcher + .env (Docker uses compose instead)
+run.bat
+.env
+.env.example

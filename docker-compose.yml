@@ -1,0 +1,77 @@
+# Full stack: Postgres (schema auto-seeded), Redis (price bus), and the app
+# (main process + spawned isolated bidder, both in one container).
+#
+# Creds come from a local .env (see .env.example). One .env drives both the
+# postgres service and the app's DB connection -> no duplication.
+#
+# Run foreground so Ctrl+C reaches the app for a graceful bidder stop + drain:
+#   docker compose up --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Exposed on the host so native (non-docker) runs and debugging tools can
+      # reach the DB at localhost:5432. The app inside compose still uses the
+      # internal `postgres` hostname.
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      # Auto-applied on FIRST init only (empty data dir): 01_schema then 02_seed.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      # Exposed so a natively-run app (python main.py) can use the bus at
+      # localhost:6379. Inside compose the app uses the internal `redis` host.
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_NAME: ${POSTGRES_DB}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      # Pick which configured user to run as without the interactive prompt.
+      BOT_USER: ${BOT_USER:-1}
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./secrets:/app/secrets:ro
+      - ./logs:/app/logs
+    # Keep STDIN/TTY so Ctrl+C delivers SIGINT for the graceful shutdown path.
+    stdin_open: true
+    tty: true
+    # NOT unless-stopped: a Steam login failure must NOT auto-restart, or the app
+    # re-logs in every few seconds and Steam rate-limits / locks the account. Fail
+    # loud instead; the app refreshes its own Steam session internally while running.
+    restart: "no"
+
+volumes:
+  pg-data:
+  redis-data:
