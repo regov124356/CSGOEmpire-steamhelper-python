@@ -218,7 +218,8 @@ class CSGOEmpireClient:
                  max_retries: int = 3, timeout: float = 30.0,
                  redis=None, shared_key: str = "empire:rl",
                  shared_max: Optional[int] = None,
-                 fallback_max: Optional[int] = None):
+                 fallback_max: Optional[int] = None,
+                 warm_bid_connection: bool = True):
         self.api_key = api_key
         self.base_url = f"https://{host}/api/v2"
         self.max_retries = max_retries
@@ -249,6 +250,11 @@ class CSGOEmpireClient:
         self._last_bid_activity: float = time.monotonic()
         self._closing: bool = False
         self._warmer_task: Optional[asyncio.Task] = None
+        # Only the bidder places bids, so only it needs the kept-warm bid
+        # connection. TradeBot (main) never calls place_bid; warming a bid session
+        # it never uses just burns ~7 req/min of the shared rate budget pinging
+        # automation/status. When False, skip the bid session + warmer entirely.
+        self._warm_bids = warm_bid_connection
         # Rolling per-endpoint log of dispatched requests over the limiter window,
         # so a 429 can be logged with the breakdown of the burst that tripped it
         # (see _note_request / _log_429). In-memory deque — cheap on the hot path.
@@ -261,8 +267,10 @@ class CSGOEmpireClient:
     async def __aenter__(self) -> "CSGOEmpireClient":
         self._ensure_session()
         # Open + start warming the bid connection up front so the very first
-        # auction bid lands on a hot connection, not a cold one.
-        self._ensure_bid_session()
+        # auction bid lands on a hot connection, not a cold one. Skipped for a
+        # non-bidding client (main/TradeBot) — see _warm_bids.
+        if self._warm_bids:
+            self._ensure_bid_session()
         return self
 
     async def __aexit__(self, *exc) -> None:
@@ -289,7 +297,8 @@ class CSGOEmpireClient:
     def _ensure_bid_session(self) -> aiohttp.ClientSession:
         if self._bid_session is None or self._bid_session.closed:
             self._bid_session = self._new_session()
-        self._ensure_warmer()
+        if self._warm_bids:
+            self._ensure_warmer()
         return self._bid_session
 
     def _ensure_warmer(self) -> None:

@@ -98,7 +98,8 @@ async def run_all():
 
     async with CSGOEmpireClient(bearer_auth, redis=limiter_redis,
                                 shared_max=SHARED_RL_MAX,
-                                fallback_max=MAIN_FALLBACK_MAX) as empire, \
+                                fallback_max=MAIN_FALLBACK_MAX,
+                                warm_bid_connection=False) as empire, \
             CSFloatClient(api_key_float) as csfloat:
         bot = TradeBot(steam=steam_client, empire=empire, db=db,
                        telegram=telegram, divider=divider)
