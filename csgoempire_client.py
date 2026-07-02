@@ -29,6 +29,8 @@ from typing import Any, Optional
 import aiohttp
 
 from logger import logger
+from shared_ratelimit import RateLimitBlocked as _RateLimitBlocked
+from shared_ratelimit import SharedRateLimiter, make_redis
 
 DEFAULT_HOST = "csgoempire.io"
 
@@ -109,20 +111,6 @@ class CSGOEmpireError(Exception):
         super().__init__(message)
         self.status = status
         self.payload = payload
-
-
-class _RateLimitBlocked(Exception):
-    """Internal: a fail-fast acquirer hit the limiter's hard block.
-
-    Raised by ``_RateLimiter.acquire(fail_fast=True)`` when the limiter is paused
-    by a prior 429 / quota-exhausted header. The caller (a time-sensitive bid)
-    bails immediately instead of queueing for the whole ~60s block and then firing
-    into a still-banned server — that queue-then-dump is what re-trips the limit.
-    """
-
-    def __init__(self, retry_after: float):
-        super().__init__(f"rate-limit hard block, ~{retry_after:.0f}s remaining")
-        self.retry_after = retry_after
 
 
 class _RateLimiter:
@@ -227,12 +215,25 @@ class CSGOEmpireClient:
 
     def __init__(self, api_key: str, *, host: str = DEFAULT_HOST,
                  max_requests: int = 120, window: float = 60.0,
-                 max_retries: int = 3, timeout: float = 30.0):
+                 max_retries: int = 3, timeout: float = 30.0,
+                 redis=None, shared_key: str = "empire:rl",
+                 shared_max: Optional[int] = None,
+                 fallback_max: Optional[int] = None):
         self.api_key = api_key
         self.base_url = f"https://{host}/api/v2"
         self.max_retries = max_retries
         self._timeout = aiohttp.ClientTimeout(total=timeout)
-        self._limiter = _RateLimiter(max_requests, window)
+        # Global limiter: with a Redis handle, use the CROSS-PROCESS SharedRateLimiter
+        # so main + bidder coordinate one account-wide budget (shared_max/window) and a
+        # 429 in either pauses both; on a Redis error it falls back to a LOCAL
+        # _RateLimiter(fallback_max) (the old per-process split). Without redis, plain
+        # local limiting as before. Per-endpoint buckets stay local (single-consumer).
+        if redis is not None:
+            self._limiter: Any = SharedRateLimiter(
+                redis, shared_key, shared_max or max_requests, window,
+                fallback=_RateLimiter(fallback_max or max_requests, window))
+        else:
+            self._limiter = _RateLimiter(max_requests, window)
         # Tighter buckets for the endpoints Empire rate-limits below the global
         # cap; a request acquires its endpoint bucket (if any) and the global one.
         self._endpoint_limiters: dict[str, _RateLimiter] = {

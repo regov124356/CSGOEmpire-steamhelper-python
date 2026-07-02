@@ -20,9 +20,18 @@ from bidder_main import run_bidder_process
 from logger import logger
 from price_bus import PricePublisher
 from price_service import PriceService
+from shared_ratelimit import make_redis
 from steam_client import SteamClient
 from telegram import Telegram
 from trade_bot import TradeBot
+
+# Shared account-wide rate-limit budget (main + bidder combined) and the local
+# per-process FALLBACK budgets used only when Redis is down (must stay well under
+# the shared cap so the two can't both storm: 40+70 < 110*2). See
+# PLAN_shared_ratelimit.md.
+SHARED_RL_MAX = 110       # requests / 60s, account-wide via Redis
+MAIN_FALLBACK_MAX = 40    # main's local budget on redis-down
+BIDDER_FALLBACK_MAX = 70  # bidder's local budget on redis-down
 
 # When the bidder is stopped (Ctrl+C), TradeBot keeps running this long so it can
 # still receive a late trade offer — a seller has up to 30 min to send, plus slack.
@@ -79,10 +88,17 @@ async def run_all():
     steam_client = SteamClient(api_key=api_key_steam, username=username, password=password,
                                steam_guard=steam_guard_path)
 
-    # main's Empire client only serves TradeBot -> a 30/60s slice; the isolated
-    # bidder gets 70/60s (cfg below). 30+70=100 leaves headroom under Empire's
-    # ~120/60s account-wide cap (two processes share one key but limit independently).
-    async with CSGOEmpireClient(bearer_auth, max_requests=30) as empire, \
+    # One Redis handle for the SHARED cross-process rate limiter: main + the isolated
+    # bidder each build their own handle pointing at the same empire:rl:* keys, so
+    # their combined request rate obeys ONE account-wide budget (SHARED_RL_MAX/60s)
+    # and a 429 in either process pauses both. On a Redis error each client falls
+    # back to a local per-process budget (fallback_max). The bidder builds its own
+    # handle in-child (a live connection can't cross the spawn boundary).
+    limiter_redis = make_redis(redis_host, redis_port)
+
+    async with CSGOEmpireClient(bearer_auth, redis=limiter_redis,
+                                shared_max=SHARED_RL_MAX,
+                                fallback_max=MAIN_FALLBACK_MAX) as empire, \
             CSFloatClient(api_key_float) as csfloat:
         bot = TradeBot(steam=steam_client, empire=empire, db=db,
                        telegram=telegram, divider=divider)
@@ -102,7 +118,8 @@ async def run_all():
             stop_event = ctx.Event()
             cfg = {
                 "empire_key": bearer_auth,
-                "max_requests": 70,
+                "shared_max": SHARED_RL_MAX,
+                "fallback_max": BIDDER_FALLBACK_MAX,
                 "redis_host": redis_host,
                 "redis_port": redis_port,
             }
@@ -113,6 +130,10 @@ async def run_all():
             await _run_with_isolated_bidder(proc, stop_event, tasks)
         finally:
             await price_publisher.close()
+            try:
+                await limiter_redis.aclose()
+            except Exception:
+                pass
             await db.close()
 
 

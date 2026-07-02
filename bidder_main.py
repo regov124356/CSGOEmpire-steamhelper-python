@@ -42,12 +42,19 @@ async def _run(cfg: dict, stop_event) -> None:
     from bidding_bot import BiddingBot
     from price_cache import PriceCache
     from price_bus import PriceSubscriber
+    from shared_ratelimit import make_redis
     from logger import logger as _logger
     logger = _logger.prefixed("bidder")
 
     cache = PriceCache()
-    async with CSGOEmpireClient(cfg["empire_key"],
-                                max_requests=cfg["max_requests"]) as empire:
+    # Own Redis handle for the SHARED cross-process rate limiter (same empire:rl:*
+    # keys as main): the combined main+bidder rate obeys one account-wide budget
+    # and a 429 in either process pauses both. On a Redis error the client falls
+    # back to a local per-process budget (fallback_max).
+    limiter_redis = make_redis(cfg["redis_host"], cfg["redis_port"])
+    async with CSGOEmpireClient(cfg["empire_key"], redis=limiter_redis,
+                                shared_max=cfg["shared_max"],
+                                fallback_max=cfg["fallback_max"]) as empire:
         subscriber = PriceSubscriber(cache, host=cfg["redis_host"],
                                      port=cfg["redis_port"])
         # Seed the full price snapshot before bidding so we aren't blind.
@@ -69,3 +76,7 @@ async def _run(cfg: dict, stop_event) -> None:
                 t.cancel()
             await asyncio.gather(sub_task, bidder_task, return_exceptions=True)
             await subscriber.close()
+            try:
+                await limiter_redis.aclose()
+            except Exception:
+                pass
