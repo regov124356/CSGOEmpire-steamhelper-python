@@ -23,6 +23,7 @@ class FakeWorld:
     def __init__(self, balances):
         self.balances = dict(balances)
         self.tips = []          # (sender, receiver, amount)
+        self.balance_reads = []  # live balance_of() calls (should be avoided at startup)
         self.started = []
         self.stopped = []
         self.watched = []
@@ -39,6 +40,7 @@ class FakeWorld:
         return FakeTip(ok=True, amount=amt)
 
     async def balance_of(self, h):
+        self.balance_reads.append(h.account_id)
         return self.balances.get(h.account_id, 0)
 
     async def cap_source(self, h):
@@ -93,7 +95,7 @@ def _orch(handles, world, fleet, **kw):
 async def test_fill_single_caps_and_drains():
     world = FakeWorld({"a": 50_000})
     fleet = FakeFleet()
-    h = AccountHandle("a", empire_user_id=1, free_space=800)
+    h = AccountHandle("a", empire_user_id=1, free_space=800, balance=50_000)
     await _orch([h], world, fleet).run()
     assert world.started == ["a"] and world.stopped == ["a"]
     assert ("a", True) in world.watched          # active account watched, hot
@@ -103,8 +105,8 @@ async def test_fill_single_caps_and_drains():
 async def test_rotates_pool_across_accounts():
     world = FakeWorld({"a": 50_000})             # whole pool starts on a
     fleet = FakeFleet()
-    ha = AccountHandle("a", 1, free_space=800)
-    hb = AccountHandle("b", 2, free_space=500)
+    ha = AccountHandle("a", 1, free_space=800, balance=50_000)
+    hb = AccountHandle("b", 2, free_space=500, balance=0)
     await _orch([ha, hb], world, fleet).run()
     assert world.started == ["a", "b"]           # filled a then b
     assert world.tips == [("a", "b", 50_000)]     # pool forwarded a -> b on rotation
@@ -117,7 +119,7 @@ async def test_stop_before_fill_halts_but_drains():
     world = FakeWorld({"a": 50_000})
     fleet = FakeFleet()
     stop = asyncio.Event(); stop.set()
-    h = AccountHandle("a", 1, free_space=800)
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
     await _orch([h], world, fleet, stop=stop).run()
     assert world.started == []                   # never started filling
     assert fleet.drained and fleet.stopped        # still drains outstanding trades
@@ -127,7 +129,7 @@ async def test_external_stop_during_fill():
     world = NoCapWorld({"a": 50_000})            # would fill forever without a stop
     fleet = FakeFleet()
     stop = asyncio.Event()
-    h = AccountHandle("a", 1, free_space=800)
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
     orch = _orch([h], world, fleet, stop=stop)
     task = asyncio.ensure_future(orch.run())
     await asyncio.sleep(0.02)                     # let it start filling
@@ -140,7 +142,7 @@ async def test_external_stop_during_fill():
 async def test_dust_pool_skips_fill():
     world = FakeWorld({"a": 50})                 # < 1 coin after consolidation
     fleet = FakeFleet()
-    h = AccountHandle("a", 1, free_space=800)
+    h = AccountHandle("a", 1, free_space=800, balance=50)
     await _orch([h], world, fleet).run()
     assert world.started == []                   # never fills a broke account
     assert fleet.drained
@@ -149,19 +151,30 @@ async def test_dust_pool_skips_fill():
 async def test_seeds_watch_for_outstanding_tail():
     world = FakeWorld({"a": 50_000})
     fleet = FakeFleet()
-    ha = AccountHandle("a", 1, free_space=800)
+    ha = AccountHandle("a", 1, free_space=800, balance=50_000)
     # b is FULL (free 0 -> not in plan) but has an outstanding buy-now tail to accept
-    hb = AccountHandle("b", 2, free_space=0, outstanding=3)
+    hb = AccountHandle("b", 2, free_space=0, outstanding=3, balance=0)
     await _orch([ha, hb], world, fleet).run()
     assert ("b", False) in world.watched         # tail seeded COLD despite never filling b
     assert ("a", True) in world.watched          # a filled -> watched hot
     assert world.started == ["a"]                # only a is fillable
 
 
+async def test_first_fill_uses_census_no_live_balance_read():
+    # Pool already on the most-free account: the first fill must NOT read live balance
+    # (census is fresh) — that avoids a startup /metadata/socket 429 that stalls the bidder.
+    world = FakeWorld({"a": 50_000})
+    fleet = FakeFleet()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    await _orch([h], world, fleet).run()
+    assert world.started == ["a"]
+    assert world.balance_reads == []             # census balance used, no metadata hit
+
+
 async def test_no_fillable_still_drains():
     world = FakeWorld({})
     fleet = FakeFleet()
-    hb = AccountHandle("b", 2, free_space=0, outstanding=2)
+    hb = AccountHandle("b", 2, free_space=0, outstanding=2, balance=0)
     await _orch([hb], world, fleet).run()
     assert world.started == []
     assert ("b", False) in world.watched and fleet.drained

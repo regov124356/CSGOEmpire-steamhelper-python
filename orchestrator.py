@@ -102,6 +102,7 @@ class AccountHandle:
     free_space: int
     outstanding: int = 0
     ok: bool = True
+    balance: int = 0            # coincents at census (used to skip redundant startup reads)
 
 
 class Orchestrator:
@@ -159,18 +160,30 @@ class Orchestrator:
                 self._ensure_watch(h, hot=False)      # tails start cold
 
     # -- pool movement ---------------------------------------------------------
-    async def _consolidate_pool_to(self, target: AccountHandle) -> int:
+    async def _consolidate_pool_to(self, target: AccountHandle, *,
+                                   use_census: bool = False) -> int:
         """Tip every OTHER account's balance onto ``target`` so it holds the whole
-        pool, then return target's live balance. In steady single-hop rotation only the
+        pool, then return target's balance. In steady single-hop rotation only the
         just-capped account still holds coins (the rest dust-skip); at a spread cold
         start this gathers them all. Tips are idempotent (dust-skip), so a mid-tip
-        restart doesn't double-move."""
+        restart doesn't double-move.
+
+        ``use_census`` (first fill only): trust the census balances instead of live
+        metadata reads — skip census-dust senders and, if nothing moved, return the
+        target's census balance. This avoids main hitting the tightly-limited
+        /metadata/socket at startup (census already read it), leaving that per-account
+        budget for the just-spawned bidder's socket auth — which otherwise 429s and
+        blocks the account 65s (bidder then sees balance 0 and skips real deals)."""
+        tipped = False
         for h in self.handles:
             if h.account_id == target.account_id:
                 continue
+            if use_census and h.balance < self.min_pool:
+                continue                    # census says dust — no live read needed
             try:
                 res = await self.tipper(h, target)
                 if res.ok and not res.skipped:
+                    tipped = True
                     logger.info(f"[orch] tipped {res.amount/100:.2f} C "
                                 f"{h.account_id} -> {target.account_id}")
                 elif not res.ok:
@@ -179,6 +192,10 @@ class Orchestrator:
             except Exception as e:
                 logger.exception(f"[orch] tip {h.account_id} -> {target.account_id} "
                                  f"errored: {e}")
+        if use_census and not tipped:
+            # Pool already on target; census balance is still fresh (startup) — don't
+            # re-read metadata (429-tight, and the bidder needs that budget now).
+            return target.balance
         return await self.balance_of(target)
 
     # -- fill / rotation -------------------------------------------------------
@@ -208,10 +225,12 @@ class Orchestrator:
         self._seed_watches()
         if not plan:
             logger.info("[orch] no account has free space — nothing to fill")
-        for active in plan:
+        for idx, active in enumerate(plan):
             if self.stop.is_set():
                 break
-            pool = await self._consolidate_pool_to(active)
+            # First fill trusts census balances (avoid a startup metadata 429 that
+            # would stall the bidder); rotations re-read live (census is stale by then).
+            pool = await self._consolidate_pool_to(active, use_census=(idx == 0))
             if pool < self.min_pool:
                 logger.warning(f"[orch] pool {pool/100:.2f} C < 1 coin after "
                                f"consolidation onto {active.account_id} — done filling")

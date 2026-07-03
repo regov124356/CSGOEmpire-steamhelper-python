@@ -286,7 +286,7 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
             runtimes[c.account_id] = AccountRuntime(
                 user, empire_by_acct[c.account_id], c, steam_rl)
             handles.append(AccountHandle(c.account_id, c.empire_user_id, c.free_space,
-                                         outstanding=c.outstanding))
+                                         outstanding=c.outstanding, balance=c.balance))
 
         fleet = FleetWatcher()
         spawn_cfg = {
