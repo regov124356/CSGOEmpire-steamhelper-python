@@ -53,6 +53,10 @@ class TradeBot:
         # Account tag prefixed onto Telegram alerts (dispute / unrecorded-purchase) so a
         # multi-account fleet's alerts name WHICH account. Empty in single-account use.
         self.label = label
+        # Per-account log identity: every TradeBot line is tagged (source "trade:<account>")
+        # so a multi-account fleet's [offers]/[accept]/[recv] logs are separable. Falls
+        # back to the shared "trade" logger when unlabelled (single-account).
+        self.log = _logger.prefixed(f"trade:{label}") if label else logger
         # Process-local Steam IP guardrail (shared with the inventory-cap publisher).
         # None -> no throttling (kept optional so tests/tools can build a bare TradeBot).
         self.steam_rl = steam_rl
@@ -108,9 +112,9 @@ class TradeBot:
                         token = await asyncio.to_thread(self.steam.get_access_token)
                         result = await self.empire.update_access_token(token)
                         if not result.get('success'):
-                            logger.error(f"[token] update failed: {result}")
+                            self.log.error(f"[token] update failed: {result}")
                         else:
-                            logger.info("[token] Steam access token refreshed on Empire")
+                            self.log.info("[token] Steam access token refreshed on Empire")
                         await asyncio.sleep(60)
                         continue
 
@@ -124,7 +128,7 @@ class TradeBot:
 
                 await asyncio.sleep(60)
             except Exception as e:
-                logger.exception(f"[token] automation loop error: {e}")
+                self.log.exception(f"[token] automation loop error: {e}")
                 await asyncio.sleep(60)
 
     # ------------------------------------------------------------------ #
@@ -132,11 +136,11 @@ class TradeBot:
     # ------------------------------------------------------------------ #
     async def check_new_offers_loop(self) -> None:
         while True:
-            logger.info("[offers] checking for new trade offers...")
+            self.log.info("[offers] checking for new trade offers...")
             try:
                 await self.check_once()
             except Exception as e:
-                logger.exception(f"[offers] check failed: {e}")
+                self.log.exception(f"[offers] check failed: {e}")
             finally:
                 await asyncio.sleep(60 + random.randint(0, 120))
 
@@ -147,7 +151,7 @@ class TradeBot:
         try:
             response = await self.empire.get_active_trades()
         except CSGOEmpireError as e:
-            logger.error(f"[offers] fetch withdrawals failed: {e}")
+            self.log.error(f"[offers] fetch withdrawals failed: {e}")
             return []
         return response.get("data", {}).get("withdrawals", [])
 
@@ -193,7 +197,7 @@ class TradeBot:
 
             if oe_expires_soon and oe_status != TradeStatus.DISPUTED:
                 if await self._already_purchased(oe_tradeoffer_id):
-                    logger.info(f"[dispute] skip {oe_tradeoffer_id} — already recorded as "
+                    self.log.info(f"[dispute] skip {oe_tradeoffer_id} — already recorded as "
                                 f"purchased (mark-received likely failed earlier)")
                 else:
                     await self.dispute_and_notify(
@@ -216,7 +220,7 @@ class TradeBot:
                             accepted = await self._steam_call(
                                 STEAM_PRIO_ACCEPT, self.steam.accept_trade_offer, so_tradeoffer_id)
                         except Exception as err:
-                            logger.error(f"[accept] steam offer {so_tradeoffer_id} "
+                            self.log.error(f"[accept] steam offer {so_tradeoffer_id} "
                                          f"({oe_market_name} from {oe_steam_name}) failed: {err}")
                             break
 
@@ -229,12 +233,12 @@ class TradeBot:
                         if not (isinstance(accepted, dict) and accepted.get("tradeid")):
                             reason = (accepted.get("strError")
                                       if isinstance(accepted, dict) else accepted)
-                            logger.error(f"[accept] steam offer {so_tradeoffer_id} "
+                            self.log.error(f"[accept] steam offer {so_tradeoffer_id} "
                                          f"({oe_market_name} from {oe_steam_name}) NOT accepted: "
                                          f"{reason!r} — skipping mark-received/record")
                             break
 
-                        logger.info(f"[accept] steam offer {so_tradeoffer_id} from "
+                        self.log.info(f"[accept] steam offer {so_tradeoffer_id} from "
                                     f"{oe_steam_name} ({so_steamid64}) — {oe_market_name} accepted")
                         tasks.append(asyncio.create_task(self._mark_received_safe(
                             oe_item_id, so_tradeoffer_id, oe_tradeoffer_id, so_market_hash_name, oe_steam_name, so_steamid64)))
@@ -252,12 +256,12 @@ class TradeBot:
                 else:
                     await self._steam_call(
                         STEAM_PRIO_OFFERS, self.steam.decline_trade_offer, so_tradeoffer_id)
-                    logger.info(f"[decline] offer {so_tradeoffer_id} from {so_steamid64} "
+                    self.log.info(f"[decline] offer {so_tradeoffer_id} from {so_steamid64} "
                                 f"— wants items from us")
                     offers_steam.remove(so)
 
         if offers_steam:
-            logger.info(f"[offers] {len(offers_steam)} unmatched offer(s)")
+            self.log.info(f"[offers] {len(offers_steam)} unmatched offer(s)")
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -271,7 +275,7 @@ class TradeBot:
         try:
             return await self.db.check_trade_id_exists(trade_id)
         except Exception as err:
-            logger.error(f"[dispute] cannot verify trade {trade_id} before dispute: {err}")
+            self.log.error(f"[dispute] cannot verify trade {trade_id} before dispute: {err}")
             return False
 
     async def _record_purchase(self, asset_id, market_name, total_value, seller_id,
@@ -295,7 +299,7 @@ class TradeBot:
                 empire_created_at=empire_created_at,
                 empire_confirmed_at=empire_confirmed_at)
         except Exception as db_err:
-            logger.error(f"[db] write failed for accepted trade {empire_tradeoffer_id}: {db_err}")
+            self.log.error(f"[db] write failed for accepted trade {empire_tradeoffer_id}: {db_err}")
             await self._alert_unrecorded(
                 market_name, total_value, seller_name, seller_id,
                 empire_tradeoffer_id, steam_tradeoffer_id, profile_url, reason=str(db_err))
@@ -303,7 +307,7 @@ class TradeBot:
         if not recorded:
             # No exception, but 0 rows inserted -> the item name isn't in `items`, so
             # the buy would have vanished silently. Alert to add it by hand.
-            logger.error(f"[db] purchase of {market_name} not recorded — item not in "
+            self.log.error(f"[db] purchase of {market_name} not recorded — item not in "
                          f"`items` (trade {empire_tradeoffer_id})")
             await self._alert_unrecorded(
                 market_name, total_value, seller_name, seller_id,
@@ -326,21 +330,21 @@ class TradeBot:
                 f"steam_tradeoffer_id: {steam_tradeoffer_id},\n"
                 f"profile url: {profile_url}"))
         except Exception as tg_err:
-            logger.error(f"[db] failed to alert about unrecorded trade {empire_tradeoffer_id}: {tg_err}")
+            self.log.error(f"[db] failed to alert about unrecorded trade {empire_tradeoffer_id}: {tg_err}")
 
     async def _mark_received_safe(self, item_id, tradeoffer_id, empire_offer_id, market_name, steam_name, steamid64 ) -> None:
         # NOTE: Empire's dispute/received endpoints are passed item_id here (not
         # tradeoffer_id as the docs label the path) — matches the working setup.
         try:
             await self.empire.mark_as_received(item_id)
-            logger.info(f"[recv] {market_name} (empire item {item_id}, empire offer "
+            self.log.info(f"[recv] {market_name} (empire item {item_id}, empire offer "
                         f"{empire_offer_id}) marked as received")
         except CSGOEmpireError as err:
             if err.status == 404:
-                logger.warning(f"[recv] {market_name} (steam offer {tradeoffer_id}) "
+                self.log.warning(f"[recv] {market_name} (steam offer {tradeoffer_id}) "
                                f"not found on Empire (mark-as-received)")
             else:
-                logger.error(f"[recv] {market_name} (empire item {item_id}) "
+                self.log.error(f"[recv] {market_name} (empire item {item_id}) "
                              f"mark-as-received failed: {err}")
 
     async def dispute_and_notify(self, item_id, market_name: str, created_at: str,
@@ -349,7 +353,7 @@ class TradeBot:
         try:
             await self.empire.dispute_trade(item_id)
         except CSGOEmpireError as err:
-            logger.error(f"[dispute] {market_name} (empire item {item_id}) "
+            self.log.error(f"[dispute] {market_name} (empire item {item_id}) "
                          f"failed on CSGOEmpire: {err}")
             return
 
@@ -369,12 +373,12 @@ class TradeBot:
         try:
             await self.telegram.send_message(message)
         except Exception as telegram_err:
-            logger.warning(f"[telegram] not sent: {telegram_err}")
+            self.log.warning(f"[telegram] not sent: {telegram_err}")
             await asyncio.sleep(3)
             try:
                 await self.telegram.send_message(message)
             except Exception as retry_err:
-                logger.error(f"[telegram] retry failed: {retry_err}")
+                self.log.error(f"[telegram] retry failed: {retry_err}")
 
-        logger.info(f"[dispute] {market_name} — value {total_value / 100:.2f} C, "
+        self.log.info(f"[dispute] {market_name} — value {total_value / 100:.2f} C, "
                     f"bought {bought}, seller {steam_name} ({steam_id64})")
