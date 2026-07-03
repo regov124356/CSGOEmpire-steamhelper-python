@@ -70,6 +70,17 @@ async def test_next_delay_hot_vs_cold():
     assert w.next_delay(now) == COLD_INTERVAL
 
 
+async def test_active_pins_hot_regardless_of_left_at():
+    now = 10_000.0
+    w, _ = _watch([[]])
+    w._nearest = None
+    w.left_at = now - HOT_DURATION - 1                  # would be cold on left_at alone
+    w.active = True                                     # but pinned hot while filling
+    assert w.next_delay(now) == HOT_INTERVAL
+    w.active = False
+    assert w.next_delay(now) == COLD_INTERVAL           # released -> cold again
+
+
 async def test_fleet_drains_and_aggregates():
     fw = FleetWatcher()
     w, _ = _watch([[]])                                 # drains on first tick

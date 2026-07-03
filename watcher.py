@@ -109,11 +109,16 @@ class AccountWatch:
     they start cold.
     """
 
-    def __init__(self, account_id: str, tradebot, ensure_steam, *, left_at=None):
+    def __init__(self, account_id: str, tradebot, ensure_steam, *, left_at=None,
+                 active: bool = False):
         self.account_id = account_id
         self.bot = tradebot                 # needs _fetch_withdrawals + check_once
         self.ensure_steam = ensure_steam    # async, idempotent: log in + set bot.steam
         self.left_at = time.time() if left_at is None else left_at
+        # While ``active`` (the account is the current bidder) the watch is PINNED hot —
+        # it buys continuously, so accept its offers promptly the whole time. On rotate-off
+        # active is cleared and left_at reset to now, giving a 33-min hot tail then cold.
+        self.active = active
         self.outstanding: int | None = None
         self._nearest = None
         self.done = False
@@ -130,7 +135,7 @@ class AccountWatch:
 
     def next_delay(self, now: float | None = None) -> float:
         now = time.time() if now is None else now
-        in_hot = (now - self.left_at) < HOT_DURATION
+        in_hot = self.active or (now - self.left_at) < HOT_DURATION
         return next_poll_delay(now, in_hot, self._nearest)
 
     async def run(self, stop: asyncio.Event) -> None:

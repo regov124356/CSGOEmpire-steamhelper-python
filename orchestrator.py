@@ -123,7 +123,7 @@ class Orchestrator:
     halts starting/continuing fills but still drains outstanding trades."""
 
     def __init__(self, handles: list, fleet, *, tipper, balance_of, filler,
-                 cap_source, add_watch, promote_watch=None,
+                 cap_source, add_watch, activate_watch=None, deactivate_watch=None,
                  stop: asyncio.Event | None = None,
                  sustain: float = ROTATE_SUSTAIN_SECONDS, poll_interval: float = 10.0,
                  min_pool: int = MIN_POOL_COINCENTS,
@@ -136,29 +136,28 @@ class Orchestrator:
         self.filler = filler
         self.cap_source = cap_source
         self.add_watch = add_watch
-        self.promote_watch = promote_watch   # cold tail -> hot when it becomes active
+        # Pin an account's watch HOT while it is the active bidder / release it (33-min
+        # hot tail then cold) when it rotates off. No-ops if not provided (tests).
+        self.activate_watch = activate_watch
+        self.deactivate_watch = deactivate_watch
         self.stop = stop or asyncio.Event()
         self.sustain = sustain
         self.poll_interval = poll_interval
         self.min_pool = min_pool
         self.cap_stale_ttl = cap_stale_ttl
         self._now = now_fn
-        self._watched: dict[str, bool] = {}   # account_id -> currently hot?
+        self._watched: set[str] = set()
 
     # -- watches ---------------------------------------------------------------
     def _ensure_watch(self, handle: AccountHandle, *, hot: bool) -> None:
-        """Register an account with the fleet watcher. The active account needs it (its
-        buys generate trades to accept) and must be HOT; census-discovered tails are
-        seeded up front and start COLD. An account seeded COLD as a tail that LATER
-        becomes the active fill is promoted to HOT (else it would keep polling at the
-        30-min cold cadence while actively buying)."""
-        cur = self._watched.get(handle.account_id)
-        if cur is None:
-            self.add_watch(handle, hot)
-            self._watched[handle.account_id] = hot
-        elif hot and not cur and self.promote_watch is not None:
-            self.promote_watch(handle)
-            self._watched[handle.account_id] = True
+        """Register an account with the fleet watcher exactly once. Census-discovered
+        tails are seeded up front (COLD); the active account is (also) ensured before it
+        fills. HOT/COLD pinning while active is handled separately by activate/deactivate,
+        so this only creates the watch."""
+        if handle.account_id in self._watched:
+            return
+        self.add_watch(handle, hot)
+        self._watched.add(handle.account_id)
 
     def _seed_watches(self) -> None:
         for h in self.handles:
@@ -242,6 +241,8 @@ class Orchestrator:
                                f"consolidation onto {active.account_id} — done filling")
                 break
             self._ensure_watch(active, hot=True)      # active account: prompt acceptance
+            if self.activate_watch is not None:
+                self.activate_watch(active)           # pin HOT for the whole fill
             logger.info(f"[orch] filling {active.account_id} "
                         f"(free {active.free_space}, pool {pool/100:.2f} C)")
             await self.filler.start(active)
@@ -249,6 +250,8 @@ class Orchestrator:
                 outcome = await self._await_cap_or_stop(active)
             finally:
                 await self.filler.stop(active)
+                if self.deactivate_watch is not None:
+                    self.deactivate_watch(active)     # rotate off: 33-min hot tail then cold
             if outcome == "stop":
                 logger.info("[orch] stop requested — halting fills, draining trades")
                 break

@@ -27,7 +27,8 @@ class FakeWorld:
         self.started = []
         self.stopped = []
         self.watched = []
-        self.promoted = []      # accounts promoted cold->hot on activation
+        self.activated = []     # accounts pinned hot while actively filling
+        self.deactivated = []   # accounts released (rotated off)
         self.capped = set()
 
     # ports --------------------------------------------------------------
@@ -52,8 +53,11 @@ class FakeWorld:
     def add_watch(self, h, hot):
         self.watched.append((h.account_id, hot))
 
-    def promote_watch(self, h):
-        self.promoted.append(h.account_id)
+    def activate_watch(self, h):
+        self.activated.append(h.account_id)
+
+    def deactivate_watch(self, h):
+        self.deactivated.append(h.account_id)
 
     # filler port --------------------------------------------------------
     async def start(self, h):
@@ -93,7 +97,8 @@ def _orch(handles, world, fleet, **kw):
     return Orchestrator(handles, fleet, tipper=world.tipper,
                         balance_of=world.balance_of, filler=world,
                         cap_source=world.cap_source, add_watch=world.add_watch,
-                        promote_watch=world.promote_watch,
+                        activate_watch=world.activate_watch,
+                        deactivate_watch=world.deactivate_watch,
                         sustain=0.0, poll_interval=0.001, **kw)
 
 
@@ -176,16 +181,16 @@ async def test_first_fill_uses_census_no_live_balance_read():
     assert world.balance_reads == []             # census balance used, no metadata hit
 
 
-async def test_active_account_with_tail_promoted_hot():
-    # The active fill account ALSO has outstanding trades -> it is seeded COLD by
-    # _seed_watches, then must be PROMOTED to hot when it becomes the active fill
-    # (else it accepts its own buys' offers at the slow 30-min cold cadence).
+async def test_active_account_pinned_hot_then_released():
+    # The active fill account ALSO has outstanding trades -> seeded COLD by _seed_watches,
+    # then pinned HOT while it fills, and released (33-min tail) when it rotates off.
     world = FakeWorld({"a": 50_000})
     fleet = FakeFleet()
     ha = AccountHandle("a", 1, free_space=800, outstanding=3, balance=50_000)
     await _orch([ha], world, fleet).run()
     assert ("a", False) in world.watched         # seeded cold as a tail first
-    assert world.promoted == ["a"]               # promoted to hot on activation
+    assert world.activated == ["a"]              # pinned hot while filling
+    assert world.deactivated == ["a"]            # released on stop/rotate
     assert world.started == ["a"]
 
 

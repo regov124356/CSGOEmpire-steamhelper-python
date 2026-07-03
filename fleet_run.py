@@ -234,15 +234,24 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
         watches[rt.account_id] = watch
         fleet.add(watch)
 
-    def promote_watch(handle):
-        """A tail seeded COLD is now the active fill — reset left_at to now so it polls
-        at the hot cadence (prompt acceptance) while buying, instead of every 30 min."""
+    def activate_watch(handle):
+        """The account is now the active bidder — pin its watch HOT for the whole fill
+        (it buys continuously, so accept promptly), regardless of the 33-min window."""
         w = watches.get(handle.account_id)
-        if w is not None:
-            w.left_at = time.time()
-            logger.info(f"[fleet] {handle.account_id} watch promoted to hot (now active)")
+        if w is not None and not w.active:
+            w.active = True
+            logger.info(f"[fleet] {handle.account_id} watch active — hot while filling")
 
-    return tipper, balance_of, cap_source, add_watch, promote_watch
+    def deactivate_watch(handle):
+        """The account rotated off — release the hot pin and start the 33-min hot tail
+        (left_at=now) so recent sends are still caught, then it relaxes to cold."""
+        w = watches.get(handle.account_id)
+        if w is not None and w.active:
+            w.active = False
+            w.left_at = time.time()
+            logger.info(f"[fleet] {handle.account_id} watch off — hot tail 33m then cold")
+
+    return tipper, balance_of, cap_source, add_watch, activate_watch, deactivate_watch
 
 
 async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redis,
@@ -311,14 +320,14 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
         }
         filler = BidderFiller(runtimes, spawn_cfg=spawn_cfg, redis=limiter_redis,
                               steam_rl=steam_rl, inv_cap_cfg=inv_cap_cfg)
-        tipper, balance_of, cap_source, add_watch, promote_watch = _make_ports(
-            runtimes, fleet, filler, limiter_redis,
-            db=db, telegram=telegram, divider=divider, steam_rl=steam_rl)
+        tipper, balance_of, cap_source, add_watch, activate_watch, deactivate_watch = \
+            _make_ports(runtimes, fleet, filler, limiter_redis,
+                        db=db, telegram=telegram, divider=divider, steam_rl=steam_rl)
 
         orch = Orchestrator(
             handles, fleet, tipper=tipper, balance_of=balance_of, filler=filler,
-            cap_source=cap_source, add_watch=add_watch, promote_watch=promote_watch,
-            stop=stop,
+            cap_source=cap_source, add_watch=add_watch, activate_watch=activate_watch,
+            deactivate_watch=deactivate_watch, stop=stop,
             sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
             poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
 

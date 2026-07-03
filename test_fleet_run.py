@@ -141,9 +141,9 @@ async def test_make_ports_balance_cap_and_watch():
     redis = FakeRedis({"empire:invcap:acc:state":
                        json.dumps({"used": 951, "stopped": True, "ts": time.time()})})
 
-    tipper, balance_of, cap_source, add_watch, promote_watch = _make_ports(
-        runtimes, fleet, filler=None, redis=redis,
-        db=None, telegram=None, divider=1.0, steam_rl=None)
+    tipper, balance_of, cap_source, add_watch, activate_watch, deactivate_watch = \
+        _make_ports(runtimes, fleet, filler=None, redis=redis,
+                    db=None, telegram=None, divider=1.0, steam_rl=None)
 
     assert await balance_of(_H("acc")) == 4200         # reads live metadata balance
     raw = await cap_source(_H("acc"))
@@ -152,10 +152,12 @@ async def test_make_ports_balance_cap_and_watch():
     add_watch(_H("acc"), False)                         # seed the watch COLD
     assert len(fleet.added) == 1
     w = fleet.added[0]
-    assert w.account_id == "acc"
+    assert w.account_id == "acc" and w.active is False
+    activate_watch(_H("acc"))                           # active bidder -> pinned hot
+    assert w.active is True
     cold_left_at = w.left_at
-    promote_watch(_H("acc"))                            # promote to hot when it goes active
-    assert w.left_at > cold_left_at                     # left_at reset to ~now (hot)
+    deactivate_watch(_H("acc"))                         # rotate off -> hot tail then cold
+    assert w.active is False and w.left_at >= cold_left_at
 
 
 async def _run():
