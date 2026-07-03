@@ -47,7 +47,7 @@ IN_FLIGHT_WITHDRAWAL_STATUSES = frozenset({0, 2, 3, 4, 5, 11})
 # MAIN side: compute the authoritative base and publish to Redis
 # ---------------------------------------------------------------------------- #
 class InventoryCountPublisher:
-    def __init__(self, steam, empire, redis, *, interval: float = 30.0,
+    def __init__(self, steam, empire, redis, *, interval: float = 120.0,
                  key: str = REDIS_KEY):
         self.steam = steam
         self.empire = empire
@@ -83,7 +83,7 @@ class InventoryCountPublisher:
 # ---------------------------------------------------------------------------- #
 class InventoryCap:
     def __init__(self, redis, *, stop: int = 950, resume: int = 940,
-                 poll_interval: float = 5.0, stale_ttl: float = 90.0,
+                 poll_interval: float = 5.0, stale_ttl: float = 300.0,
                  telegram=None, key: str = REDIS_KEY):
         if resume >= stop:
             raise ValueError(f"resume ({resume}) must be < stop ({stop})")
