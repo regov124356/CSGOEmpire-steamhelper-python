@@ -27,6 +27,7 @@ class FakeWorld:
         self.started = []
         self.stopped = []
         self.watched = []
+        self.promoted = []      # accounts promoted cold->hot on activation
         self.capped = set()
 
     # ports --------------------------------------------------------------
@@ -50,6 +51,9 @@ class FakeWorld:
 
     def add_watch(self, h, hot):
         self.watched.append((h.account_id, hot))
+
+    def promote_watch(self, h):
+        self.promoted.append(h.account_id)
 
     # filler port --------------------------------------------------------
     async def start(self, h):
@@ -89,6 +93,7 @@ def _orch(handles, world, fleet, **kw):
     return Orchestrator(handles, fleet, tipper=world.tipper,
                         balance_of=world.balance_of, filler=world,
                         cap_source=world.cap_source, add_watch=world.add_watch,
+                        promote_watch=world.promote_watch,
                         sustain=0.0, poll_interval=0.001, **kw)
 
 
@@ -169,6 +174,19 @@ async def test_first_fill_uses_census_no_live_balance_read():
     await _orch([h], world, fleet).run()
     assert world.started == ["a"]
     assert world.balance_reads == []             # census balance used, no metadata hit
+
+
+async def test_active_account_with_tail_promoted_hot():
+    # The active fill account ALSO has outstanding trades -> it is seeded COLD by
+    # _seed_watches, then must be PROMOTED to hot when it becomes the active fill
+    # (else it accepts its own buys' offers at the slow 30-min cold cadence).
+    world = FakeWorld({"a": 50_000})
+    fleet = FakeFleet()
+    ha = AccountHandle("a", 1, free_space=800, outstanding=3, balance=50_000)
+    await _orch([ha], world, fleet).run()
+    assert ("a", False) in world.watched         # seeded cold as a tail first
+    assert world.promoted == ["a"]               # promoted to hot on activation
+    assert world.started == ["a"]
 
 
 async def test_no_fillable_still_drains():

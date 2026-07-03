@@ -123,7 +123,8 @@ class Orchestrator:
     halts starting/continuing fills but still drains outstanding trades."""
 
     def __init__(self, handles: list, fleet, *, tipper, balance_of, filler,
-                 cap_source, add_watch, stop: asyncio.Event | None = None,
+                 cap_source, add_watch, promote_watch=None,
+                 stop: asyncio.Event | None = None,
                  sustain: float = ROTATE_SUSTAIN_SECONDS, poll_interval: float = 10.0,
                  min_pool: int = MIN_POOL_COINCENTS,
                  cap_stale_ttl: float = CAP_STATE_STALE_TTL,
@@ -135,24 +136,29 @@ class Orchestrator:
         self.filler = filler
         self.cap_source = cap_source
         self.add_watch = add_watch
+        self.promote_watch = promote_watch   # cold tail -> hot when it becomes active
         self.stop = stop or asyncio.Event()
         self.sustain = sustain
         self.poll_interval = poll_interval
         self.min_pool = min_pool
         self.cap_stale_ttl = cap_stale_ttl
         self._now = now_fn
-        self._watched: set[str] = set()
+        self._watched: dict[str, bool] = {}   # account_id -> currently hot?
 
     # -- watches ---------------------------------------------------------------
     def _ensure_watch(self, handle: AccountHandle, *, hot: bool) -> None:
-        """Register an account with the fleet watcher exactly once. The active account
-        needs it (its buys generate trades to accept) and starts HOT; census-discovered
-        tails on other accounts are seeded up front (their late offers/disputes aren't
-        abandoned) and start COLD."""
-        if handle.account_id in self._watched:
-            return
-        self.add_watch(handle, hot)
-        self._watched.add(handle.account_id)
+        """Register an account with the fleet watcher. The active account needs it (its
+        buys generate trades to accept) and must be HOT; census-discovered tails are
+        seeded up front and start COLD. An account seeded COLD as a tail that LATER
+        becomes the active fill is promoted to HOT (else it would keep polling at the
+        30-min cold cadence while actively buying)."""
+        cur = self._watched.get(handle.account_id)
+        if cur is None:
+            self.add_watch(handle, hot)
+            self._watched[handle.account_id] = hot
+        elif hot and not cur and self.promote_watch is not None:
+            self.promote_watch(handle)
+            self._watched[handle.account_id] = True
 
     def _seed_watches(self) -> None:
         for h in self.handles:

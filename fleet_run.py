@@ -217,6 +217,8 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
     async def cap_source(handle):
         return await redis.get(runtimes[handle.account_id].state_key)
 
+    watches: dict = {}   # account_id -> AccountWatch (for hot-promotion on activation)
+
     def add_watch(handle, hot):
         rt = runtimes[handle.account_id]
         bot = TradeBot(steam=None, empire=rt.empire, db=db, telegram=telegram,
@@ -228,9 +230,19 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
         # Hot = start in the fast-acceptance window (active account); cold = a
         # census-discovered tail that has been idle, poll it slowly.
         left_at = time.time() if hot else time.time() - HOT_DURATION - 1
-        fleet.add(AccountWatch(rt.account_id, bot, ensure_steam, left_at=left_at))
+        watch = AccountWatch(rt.account_id, bot, ensure_steam, left_at=left_at)
+        watches[rt.account_id] = watch
+        fleet.add(watch)
 
-    return tipper, balance_of, cap_source, add_watch
+    def promote_watch(handle):
+        """A tail seeded COLD is now the active fill — reset left_at to now so it polls
+        at the hot cadence (prompt acceptance) while buying, instead of every 30 min."""
+        w = watches.get(handle.account_id)
+        if w is not None:
+            w.left_at = time.time()
+            logger.info(f"[fleet] {handle.account_id} watch promoted to hot (now active)")
+
+    return tipper, balance_of, cap_source, add_watch, promote_watch
 
 
 async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redis,
@@ -299,13 +311,14 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
         }
         filler = BidderFiller(runtimes, spawn_cfg=spawn_cfg, redis=limiter_redis,
                               steam_rl=steam_rl, inv_cap_cfg=inv_cap_cfg)
-        tipper, balance_of, cap_source, add_watch = _make_ports(
+        tipper, balance_of, cap_source, add_watch, promote_watch = _make_ports(
             runtimes, fleet, filler, limiter_redis,
             db=db, telegram=telegram, divider=divider, steam_rl=steam_rl)
 
         orch = Orchestrator(
             handles, fleet, tipper=tipper, balance_of=balance_of, filler=filler,
-            cap_source=cap_source, add_watch=add_watch, stop=stop,
+            cap_source=cap_source, add_watch=add_watch, promote_watch=promote_watch,
+            stop=stop,
             sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
             poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
 
