@@ -60,10 +60,21 @@ class TradeBot:
         # Process-local Steam IP guardrail (shared with the inventory-cap publisher).
         # None -> no throttling (kept optional so tests/tools can build a bare TradeBot).
         self.steam_rl = steam_rl
+        self._alert_tasks: set = set()
 
     def _tag(self, message: str) -> str:
         """Prefix a Telegram alert with the account tag (multi-account readability)."""
         return f"[{self.label}] {message}" if self.label else message
+
+    def _notify(self, message: str) -> None:
+        """Fire-and-forget Telegram alert (account-tagged). Scheduled as a background
+        task so a slow/timing-out Telegram never blocks the trade-accept / dispute path
+        (send_message retries internally). No-op if Telegram isn't configured."""
+        if self.telegram is None:
+            return
+        task = asyncio.create_task(self.telegram.send_message(self._tag(message)))
+        self._alert_tasks.add(task)
+        task.add_done_callback(self._alert_tasks.discard)
 
     async def _steam_call(self, priority: int, fn, *args, **kwargs):
         """Run a blocking steampy call in a worker thread, gated by the Steam IP
@@ -319,18 +330,15 @@ class TradeBot:
                                 reason: str) -> None:
         """Telegram alert for a buy that was accepted on Steam but not persisted, so
         it can be added by hand. Fires on both a DB error and a silent 0-row insert."""
-        try:
-            await self.telegram.send_message(self._tag(
-                f"⚠️ Trade accepted but NOT recorded in DB — add manually!\n\n"
-                f"reason: {reason}\n"
-                f"{market_name},\n"
-                f"value: {total_value / 100},\n"
-                f"seller: {seller_name} ({seller_id}),\n"
-                f"empire_tradeoffer_id: {empire_tradeoffer_id},\n"
-                f"steam_tradeoffer_id: {steam_tradeoffer_id},\n"
-                f"profile url: {profile_url}"))
-        except Exception as tg_err:
-            self.log.error(f"[db] failed to alert about unrecorded trade {empire_tradeoffer_id}: {tg_err}")
+        self._notify(
+            f"⚠️ Trade accepted but NOT recorded in DB — add manually!\n\n"
+            f"reason: {reason}\n"
+            f"{market_name},\n"
+            f"value: {total_value / 100},\n"
+            f"seller: {seller_name} ({seller_id}),\n"
+            f"empire_tradeoffer_id: {empire_tradeoffer_id},\n"
+            f"steam_tradeoffer_id: {steam_tradeoffer_id},\n"
+            f"profile url: {profile_url}")
 
     async def _mark_received_safe(self, item_id, tradeoffer_id, empire_offer_id, market_name, steam_name, steamid64 ) -> None:
         # NOTE: Empire's dispute/received endpoints are passed item_id here (not
@@ -361,24 +369,15 @@ class TradeBot:
                   .replace(tzinfo=timezone.utc)
                   .astimezone(LOCAL_TZ)
                   .strftime("%Y-%m-%d %H:%M:%S"))
-        message = (f"Withdraw disputed! \n\n"
-                   f"{market_name},\n"
-                   f"bought: {bought},\n"
-                   f"value: {total_value / 100},\n"
-                   f"nick: {steam_name}\n"
-                   f"steamid: {steam_id64},\n"
-                   f"profile url: {profile_url}")
-        message = self._tag(message)
-
-        try:
-            await self.telegram.send_message(message)
-        except Exception as telegram_err:
-            self.log.warning(f"[telegram] not sent: {telegram_err}")
-            await asyncio.sleep(3)
-            try:
-                await self.telegram.send_message(message)
-            except Exception as retry_err:
-                self.log.error(f"[telegram] retry failed: {retry_err}")
+        # Fire-and-forget the alert (send_message retries internally) so a slow Telegram
+        # never blocks the trade-accept path — the dispute itself is already filed above.
+        self._notify(f"Withdraw disputed! \n\n"
+                     f"{market_name},\n"
+                     f"bought: {bought},\n"
+                     f"value: {total_value / 100},\n"
+                     f"nick: {steam_name}\n"
+                     f"steamid: {steam_id64},\n"
+                     f"profile url: {profile_url}")
 
         self.log.info(f"[dispute] {market_name} — value {total_value / 100:.2f} C, "
                     f"bought {bought}, seller {steam_name} ({steam_id64})")
