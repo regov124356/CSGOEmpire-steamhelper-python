@@ -124,7 +124,8 @@ class BuyResult(Enum):
 class BiddingBot:
     def __init__(self, empire: CSGOEmpireClient, cache: PriceCache,
                  cap_cfg: dict | None = None, telegram=None, redis=None,
-                 invcap_key: str | None = None, invcap_state_key: str | None = None):
+                 invcap_key: str | None = None, invcap_state_key: str | None = None,
+                 account_label: str = ""):
         self.empire = empire
         # Inventory cap: consulted before every NEW acquisition so the account never
         # hits Steam's ~1000-item limit. The authoritative count is published to
@@ -147,7 +148,8 @@ class BiddingBot:
             resume=cap_cfg.get("resume", 940),
             poll_interval=cap_cfg.get("bidder_poll_seconds", 5.0),
             stale_ttl=cap_cfg.get("stale_ttl_seconds", 660.0),
-            telegram=telegram, state_key=invcap_state_key, **cap_kwargs)
+            telegram=telegram, state_key=invcap_state_key, label=account_label,
+            **cap_kwargs)
         # In-memory price mirror written by PriceService; read on every auction
         # event instead of hitting the DB on the bidding hot path.
         self.cache = cache

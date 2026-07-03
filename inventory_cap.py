@@ -56,7 +56,7 @@ IN_FLIGHT_WITHDRAWAL_STATUSES = frozenset({0, 2, 3, 4, 5, 11})
 # ---------------------------------------------------------------------------- #
 class InventoryCountPublisher:
     def __init__(self, steam, empire, redis, *, interval: float = 300.0,
-                 key: str = REDIS_KEY, steam_rl=None):
+                 key: str = REDIS_KEY, steam_rl=None, label: str = ""):
         self.steam = steam
         self.empire = empire
         self.redis = redis
@@ -64,6 +64,8 @@ class InventoryCountPublisher:
         self.key = key
         # Process-local Steam IP guardrail (shared with TradeBot). None -> no throttling.
         self.steam_rl = steam_rl
+        # Account tag for logs (which account's inventory this publishes).
+        self._tag = f"[invcap:{label}]" if label else "[invcap]"
 
     async def publish_once(self) -> None:
         # Steam count is blocking (requests) — off the event loop, gated by the Steam
@@ -80,7 +82,7 @@ class InventoryCountPublisher:
                       if w.get("status") in IN_FLIGHT_WITHDRAWAL_STATUSES)
         base = int(steam_total) + pending
         await self.redis.set(self.key, json.dumps({"base": base, "ts": time.time()}))
-        logger.info(f"[invcap] published: steam_total={steam_total} "
+        logger.info(f"{self._tag} published: steam_total={steam_total} "
                     f"pending_withdrawals={pending} base={base}")
 
     async def run(self) -> None:
@@ -90,7 +92,7 @@ class InventoryCountPublisher:
             try:
                 await self.publish_once()
             except Exception as e:
-                logger.error(f"[invcap] publish failed: {e} — snapshot will go stale")
+                logger.error(f"{self._tag} publish failed: {e} — snapshot will go stale")
             await asyncio.sleep(self.interval)
 
 
@@ -100,10 +102,14 @@ class InventoryCountPublisher:
 class InventoryCap:
     def __init__(self, redis, *, stop: int = 950, resume: int = 940,
                  poll_interval: float = 5.0, stale_ttl: float = 660.0,
-                 telegram=None, key: str = REDIS_KEY, state_key: str | None = None):
+                 telegram=None, key: str = REDIS_KEY, state_key: str | None = None,
+                 label: str = ""):
         if resume >= stop:
             raise ValueError(f"resume ({resume}) must be < stop ({stop})")
         self.redis = redis
+        # Account tag prefixed onto Telegram alerts so a multi-account fleet's cap
+        # pause/resume messages say WHICH account (unactionable otherwise).
+        self.label = label
         self.stop = stop
         self.resume = resume
         self.poll_interval = poll_interval
@@ -208,6 +214,8 @@ class InventoryCap:
     def _alert(self, message: str) -> None:
         if self.telegram is None:
             return
+        if self.label:
+            message = f"[{self.label}] {message}"
         task = asyncio.create_task(self.telegram.send_message(message))
         self._alert_tasks.add(task)
         task.add_done_callback(self._alert_tasks.discard)

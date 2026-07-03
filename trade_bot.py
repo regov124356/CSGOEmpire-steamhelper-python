@@ -44,15 +44,22 @@ class CheckResult:
 
 class TradeBot:
     def __init__(self, steam: SteamClient, empire: CSGOEmpireClient, db: DB,
-                 telegram: Telegram, divider: float, steam_rl=None):
+                 telegram: Telegram, divider: float, steam_rl=None, label: str = ""):
         self.steam = steam
         self.empire = empire
         self.db = db
         self.telegram = telegram
         self.divider = divider
+        # Account tag prefixed onto Telegram alerts (dispute / unrecorded-purchase) so a
+        # multi-account fleet's alerts name WHICH account. Empty in single-account use.
+        self.label = label
         # Process-local Steam IP guardrail (shared with the inventory-cap publisher).
         # None -> no throttling (kept optional so tests/tools can build a bare TradeBot).
         self.steam_rl = steam_rl
+
+    def _tag(self, message: str) -> str:
+        """Prefix a Telegram alert with the account tag (multi-account readability)."""
+        return f"[{self.label}] {message}" if self.label else message
 
     async def _steam_call(self, priority: int, fn, *args, **kwargs):
         """Run a blocking steampy call in a worker thread, gated by the Steam IP
@@ -309,7 +316,7 @@ class TradeBot:
         """Telegram alert for a buy that was accepted on Steam but not persisted, so
         it can be added by hand. Fires on both a DB error and a silent 0-row insert."""
         try:
-            await self.telegram.send_message(
+            await self.telegram.send_message(self._tag(
                 f"⚠️ Trade accepted but NOT recorded in DB — add manually!\n\n"
                 f"reason: {reason}\n"
                 f"{market_name},\n"
@@ -317,7 +324,7 @@ class TradeBot:
                 f"seller: {seller_name} ({seller_id}),\n"
                 f"empire_tradeoffer_id: {empire_tradeoffer_id},\n"
                 f"steam_tradeoffer_id: {steam_tradeoffer_id},\n"
-                f"profile url: {profile_url}")
+                f"profile url: {profile_url}"))
         except Exception as tg_err:
             logger.error(f"[db] failed to alert about unrecorded trade {empire_tradeoffer_id}: {tg_err}")
 
@@ -357,6 +364,7 @@ class TradeBot:
                    f"nick: {steam_name}\n"
                    f"steamid: {steam_id64},\n"
                    f"profile url: {profile_url}")
+        message = self._tag(message)
 
         try:
             await self.telegram.send_message(message)

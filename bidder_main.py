@@ -29,7 +29,9 @@ def run_bidder_process(cfg: dict, stop_event) -> None:
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
 
     from logger import logger
-    logger.set_logfile_suffix_safe("bidder")  # own log file before anything logs
+    # Per-account log file + prefix so a multi-account fleet's bidder logs are separable.
+    _acct = cfg.get("account_id") or "bidder"
+    logger.set_logfile_suffix_safe(f"bidder-{_acct}")  # own log file before anything logs
     try:
         asyncio.run(_run(cfg, stop_event))
     except Exception as e:
@@ -44,7 +46,7 @@ async def _run(cfg: dict, stop_event) -> None:
     from price_bus import PriceSubscriber
     from shared_ratelimit import make_redis
     from logger import logger as _logger
-    logger = _logger.prefixed("bidder")
+    logger = _logger.prefixed(f"bidder:{cfg.get('account_id') or 'bidder'}")
 
     cache = PriceCache()
     # Own Redis handle for the SHARED cross-process rate limiter (same empire:rl:*
@@ -75,7 +77,8 @@ async def _run(cfg: dict, stop_event) -> None:
                             cap_cfg=cfg.get("inventory_cap"), telegram=telegram,
                             redis=limiter_redis,
                             invcap_key=cfg.get("invcap_snapshot_key"),
-                            invcap_state_key=cfg.get("invcap_state_key"))
+                            invcap_state_key=cfg.get("invcap_state_key"),
+                            account_label=cfg.get("account_id") or "")
         bidder_task = asyncio.ensure_future(bidder.run())
 
         # Watch the cross-process stop flag (sync mp.Event; poll, don't block).

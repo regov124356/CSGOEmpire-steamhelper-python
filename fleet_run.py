@@ -122,7 +122,7 @@ class BidderFiller:
         pub = InventoryCountPublisher(
             steam, rt.empire, self.redis,
             interval=self.inv_cap_cfg.get("poll_interval_seconds", 300.0),
-            key=rt.snapshot_key, steam_rl=self.steam_rl)
+            key=rt.snapshot_key, steam_rl=self.steam_rl, label=rt.account_id)
         self._publishers[rt.account_id] = asyncio.ensure_future(pub.run())
 
         cfg = dict(self.spawn_cfg)
@@ -190,7 +190,7 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
     def add_watch(handle, hot):
         rt = runtimes[handle.account_id]
         bot = TradeBot(steam=None, empire=rt.empire, db=db, telegram=telegram,
-                       divider=divider, steam_rl=steam_rl)
+                       divider=divider, steam_rl=steam_rl, label=rt.account_id)
 
         async def ensure_steam():
             bot.steam = await rt.get_steam()
