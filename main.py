@@ -116,7 +116,7 @@ async def run_all():
         inv_cap_cfg = data.get("inventory_cap", {})
         inv_publisher = InventoryCountPublisher(
             steam_client, empire, limiter_redis,
-            interval=inv_cap_cfg.get("poll_interval_seconds", 120.0))
+            interval=inv_cap_cfg.get("poll_interval_seconds", 300.0))
 
         tasks = [
             asyncio.ensure_future(bot.run()),

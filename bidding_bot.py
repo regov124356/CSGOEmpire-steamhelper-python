@@ -136,7 +136,7 @@ class BiddingBot:
             stop=cap_cfg.get("stop", 950),
             resume=cap_cfg.get("resume", 940),
             poll_interval=cap_cfg.get("bidder_poll_seconds", 5.0),
-            stale_ttl=cap_cfg.get("stale_ttl_seconds", 300.0),
+            stale_ttl=cap_cfg.get("stale_ttl_seconds", 660.0),
             telegram=telegram)
         # In-memory price mirror written by PriceService; read on every auction
         # event instead of hitting the DB on the bidding hot path.
