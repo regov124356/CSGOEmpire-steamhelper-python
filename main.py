@@ -17,6 +17,7 @@ from csgoempire_client import CSGOEmpireClient
 from db import DB
 
 from bidder_main import run_bidder_process
+from inventory_cap import InventoryCountPublisher
 from logger import logger
 from price_bus import PricePublisher
 from price_service import PriceService
@@ -109,9 +110,18 @@ async def run_all():
         price_service = PriceService(client=csfloat, db=db, divider=divider,
                                      cache=None, publisher=price_publisher)
 
+        # Publishes the authoritative inventory count (Steam ctx 2+16 + in-flight
+        # withdrawals) to Redis so the isolated bidder can enforce the item cap.
+        # Main owns the Steam client, so the Steam-side count lives here.
+        inv_cap_cfg = data.get("inventory_cap", {})
+        inv_publisher = InventoryCountPublisher(
+            steam_client, empire, limiter_redis,
+            interval=inv_cap_cfg.get("poll_interval_seconds", 30.0))
+
         tasks = [
             asyncio.ensure_future(bot.run()),
             asyncio.ensure_future(price_service.run()),
+            asyncio.ensure_future(inv_publisher.run()),
         ]
 
         try:
@@ -123,6 +133,11 @@ async def run_all():
                 "fallback_max": BIDDER_FALLBACK_MAX,
                 "redis_host": redis_host,
                 "redis_port": redis_port,
+                # Inventory cap (bidder-enforced) + Telegram creds for its pause/
+                # resume alerts. cfg must be picklable primitives (spawn boundary).
+                "inventory_cap": data.get("inventory_cap", {}),
+                "telegram_token": t_token,
+                "telegram_chat_id": t_chat_id,
             }
             proc = ctx.Process(target=run_bidder_process, args=(cfg, stop_event),
                                name="bidder")

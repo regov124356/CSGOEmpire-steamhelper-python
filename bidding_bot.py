@@ -25,6 +25,7 @@ from logger import logger as _logger
 logger = _logger.prefixed("bidder")
 from price_cache import PriceCache
 from csgoempire_client import CSGOEmpireClient, CSGOEmpireError
+from inventory_cap import InventoryCap
 
 # Websocket lives on a different host than the REST API.
 WS_URL = "wss://trade.csgoempire.com"
@@ -106,6 +107,7 @@ class BidResult(Enum):
     NO_BALANCE = 2
     SELLER_CAP = 3
     RATE_LIMITED = 4
+    INV_CAPPED = 5   # blocked by the inventory cap (Steam item-limit guard)
 
 
 class BuyResult(Enum):
@@ -116,11 +118,26 @@ class BuyResult(Enum):
     CAPPED = 2
     FAILED = 3
     NO_BALANCE = 4
+    INV_CAPPED = 5   # blocked by the inventory cap (Steam item-limit guard)
 
 
 class BiddingBot:
-    def __init__(self, empire: CSGOEmpireClient, cache: PriceCache):
+    def __init__(self, empire: CSGOEmpireClient, cache: PriceCache,
+                 cap_cfg: dict | None = None, telegram=None, redis=None):
         self.empire = empire
+        # Inventory cap: consulted before every NEW acquisition so the account never
+        # hits Steam's ~1000-item limit. The authoritative count is published to
+        # Redis by the main process (which owns the Steam client); the bidder reads
+        # it here. Defaults are safe if no config is supplied. See
+        # PLAN_inventory_cap.md.
+        cap_cfg = cap_cfg or {}
+        self._cap = InventoryCap(
+            redis,
+            stop=cap_cfg.get("stop", 950),
+            resume=cap_cfg.get("resume", 940),
+            poll_interval=cap_cfg.get("bidder_poll_seconds", 5.0),
+            stale_ttl=cap_cfg.get("stale_ttl_seconds", 90.0),
+            telegram=telegram)
         # In-memory price mirror written by PriceService; read on every auction
         # event instead of hitting the DB on the bidding hot path.
         self.cache = cache
@@ -191,6 +208,7 @@ class BiddingBot:
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
         sweeper = asyncio.create_task(self._buynow_sweeper())
+        cap_poll = asyncio.create_task(self._cap.run())
         try:
             while not self._stopping:
                 try:
@@ -207,6 +225,7 @@ class BiddingBot:
                 await asyncio.sleep(RECONNECT_DELAY)
         finally:
             sweeper.cancel()
+            cap_poll.cancel()
         logger.info("[ws] bidder stopped")
 
     async def stop(self) -> None:
@@ -496,10 +515,19 @@ class BiddingBot:
         re-arm), BOUGHT on success, FAILED otherwise (gone, price moved).
         create_withdrawal rejects an unavailable item itself, so no pre-check is
         needed. Caller must hold _buynow_lock."""
+        # Inventory cap: a buy-now is always a new Steam slot. Block at the cap so
+        # Empire's item-limit block never engages.
+        if not self._cap.allow_new(len(self._my_bids)):
+            logger.info(f"[buynow] {item_id} {market_name} skipped — inventory cap")
+            return BuyResult.INV_CAPPED
         try:
             await self.empire.create_withdrawal(item_id, int(price))
             logger.info(f"[buynow] bought {item_id} {market_name} @ "
                         f"{price / 100:.2f} C")
+            # Count it immediately so a burst of buys before the next poll can't
+            # overshoot (a buy-now never enters _my_bids, so winning_bids_held
+            # won't reflect it).
+            self._cap.note_acquired()
             await self._refresh_user_and_filters()
             return BuyResult.BOUGHT
         except CSGOEmpireError as err:
@@ -605,6 +633,13 @@ class BiddingBot:
                     self._buynow_retry.setdefault(
                         market_name, time.time() + BUYNOW_RETRY_MAX_AGE)
                     break
+                elif result is BuyResult.INV_CAPPED:
+                    # Inventory full — stop the sweep and re-arm so it retries when
+                    # a slot frees (a completed trade fires _retry_buynow).
+                    stopped = "inventory cap"
+                    self._buynow_retry.setdefault(
+                        market_name, time.time() + BUYNOW_RETRY_MAX_AGE)
+                    break
                 elif result is BuyResult.NO_BALANCE:
                     # Server confirmed we're out of coins (the local balance guard
                     # above can read stale-high within BALANCE_TTL). Stop, but don't
@@ -628,6 +663,14 @@ class BiddingBot:
         """Place a bid, escalating up to bid_max when outbid. Serialised by the
         bid lock so only one bid is in flight at a time (Empire requirement)."""
         async with self._bid_lock:
+            # Inventory cap: block only a bid on an item we DON'T already hold (a
+            # new item = a potential new Steam slot). Escalating a bid we already
+            # hold (item_id in _my_bids) adds no item, so it's always allowed even
+            # at the cap — otherwise we'd abandon auctions already reserved.
+            if item_id not in self._my_bids and not self._cap.allow_new(len(self._my_bids)):
+                logger.info(f"[bid] {item_id} skipped — inventory cap")
+                return BidResult.INV_CAPPED
+
             one_trade_retries = 0
             # A competing bid (ERR_OUTBID) means the auction is contested: it'll be
             # won and never falls through to buy-now, so a cap/rate-limit bail on a

@@ -16,6 +16,11 @@ REFRESH_MARGIN = 300
 # session is at least this old, instead of re-logging in on every request.
 MAX_TOKEN_AGE = 12 * 3600
 
+# CS2 (appid 730) inventory contexts that BOTH count toward Steam's 1000-item
+# limit. Context 2 is the small "loose" inventory Empire's API reports; context 16
+# holds the bulk (the cases the bot accumulates). The cap must sum both.
+CS2_INVENTORY_CONTEXTS = (2, 16)
+
 
 class SteamClient(SteampyClient):
     """Steam-side operations only: login, trade offers, inventory tokens.
@@ -115,3 +120,37 @@ class SteamClient(SteampyClient):
         """Fresh Steam access token (used by TradeBot to feed CSGOEmpire).
         The token is kept live by __getattribute__'s _ensure_session hook."""
         return self._access_token
+
+    def count_cs2_items(self, contexts=CS2_INVENTORY_CONTEXTS) -> int:
+        """Total physical CS2 items across the inventory contexts that count toward
+        Steam's 1000-item limit. CS2 (appid 730) splits items across TWO contexts —
+        2 and 16 — and BOTH count toward the cap (Empire's inventory API only sees
+        context 2, so it badly undercounts). Storage Unit *contents* are not listed
+        here (a unit shows as one item), so they correctly don't count. Paginates via
+        start_assetid. Blocking (requests) — call via asyncio.to_thread."""
+        steam_id = self.get_steam_id()
+        total = 0
+        for ctx in contexts:
+            start = None
+            while True:
+                url = (f"https://steamcommunity.com/inventory/{steam_id}/730/{ctx}"
+                       f"?l=english&count=2000")
+                if start:
+                    url += f"&start_assetid={start}"
+                resp = self._session.get(url, timeout=30)
+                resp.raise_for_status()
+                data = resp.json()
+                # Steam can return HTTP 200 with success:false (throttled / transient)
+                # and no assets. Trusting that would UNDER-count (the unsafe direction:
+                # the cap would think there's room). Raise so the publisher keeps the
+                # last good snapshot and the bidder fails safe on staleness. An empty
+                # inventory legitimately returns success:1 with no assets (total 0).
+                if not data.get("success"):
+                    raise RuntimeError(
+                        f"steam inventory ctx {ctx} returned success={data.get('success')!r}")
+                total += len(data.get("assets", []))
+                if data.get("more_items"):
+                    start = data.get("last_assetid")
+                    continue
+                break
+        return total

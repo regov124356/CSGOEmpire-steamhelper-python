@@ -62,7 +62,16 @@ async def _run(cfg: dict, stop_event) -> None:
         logger.info(f"[cache] seeded {subscriber.count} items from Redis")
 
         sub_task = asyncio.ensure_future(subscriber.listen())
-        bidder = BiddingBot(empire=empire, cache=cache)
+        # Rebuild Telegram in-child (the parent's instance can't cross the spawn
+        # boundary); used only for inventory-cap pause/resume alerts. Skipped if no
+        # token was passed.
+        telegram = None
+        if cfg.get("telegram_token") and cfg.get("telegram_chat_id"):
+            from telegram import Telegram
+            telegram = Telegram(cfg["telegram_token"], cfg["telegram_chat_id"])
+        bidder = BiddingBot(empire=empire, cache=cache,
+                            cap_cfg=cfg.get("inventory_cap"), telegram=telegram,
+                            redis=limiter_redis)
         bidder_task = asyncio.ensure_future(bidder.run())
 
         # Watch the cross-process stop flag (sync mp.Event; poll, don't block).
