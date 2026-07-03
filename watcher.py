@@ -10,6 +10,12 @@ This module holds the pure decision logic (status classification, nearest expiry
 adaptive cadence); the live per-account driving + the FleetWatcher manager build on it.
 """
 
+import asyncio
+import time
+
+from logger import logger
+from steam_client import SteamClient
+from steam_ratelimit import STEAM_PRIO_LOGIN
 from trade_bot import DISPUTE_THRESHOLD_SECONDS
 
 # --- withdrawal status sets (see the plan's "Watcher status handling") -----------
@@ -77,3 +83,124 @@ def next_poll_delay(now: float, in_hot_phase: bool, nearest_exp, *,
             # wake as the window opens, never later than the tier interval
             sleep = min(sleep, window_opens_in)
     return max(min_sleep, sleep)
+
+
+# ---------------------------------------------------------------------------- #
+# per-account watch + fleet manager (Stage 3c)
+# ---------------------------------------------------------------------------- #
+class AccountWatch:
+    """Watches ONE account's outstanding trades until they drain to 0.
+
+    Bound to a single account's TradeBot (its own empire+steam pair). Steam is LAZY:
+    each tick polls Empire (`_fetch_withdrawals`) and only calls `ensure_steam` +
+    `check_once` when a withdrawal is actionable ({5,11}). The account is `done` once
+    it has 0 outstanding withdrawals. `left_at` is when the bidder left the account
+    (drives the hot cadence phase); pass an old value for census-discovered tails so
+    they start cold.
+    """
+
+    def __init__(self, account_id: str, tradebot, ensure_steam, *, left_at=None):
+        self.account_id = account_id
+        self.bot = tradebot                 # needs _fetch_withdrawals + check_once
+        self.ensure_steam = ensure_steam    # async, idempotent: log in + set bot.steam
+        self.left_at = time.time() if left_at is None else left_at
+        self.outstanding: int | None = None
+        self._nearest = None
+        self.done = False
+
+    async def tick(self) -> None:
+        withdrawals = await self.bot._fetch_withdrawals()
+        if needs_steam(withdrawals):
+            await self.ensure_steam()
+            await self.bot.check_once(withdrawals)   # accept/dispute the {5,11}
+        self.outstanding = outstanding_count(withdrawals)
+        self._nearest = nearest_expiry(withdrawals)
+        if self.outstanding == 0:
+            self.done = True
+
+    def next_delay(self, now: float | None = None) -> float:
+        now = time.time() if now is None else now
+        in_hot = (now - self.left_at) < HOT_DURATION
+        return next_poll_delay(now, in_hot, self._nearest)
+
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set() and not self.done:
+            try:
+                await self.tick()
+            except Exception as e:
+                logger.exception(f"[watch:{self.account_id}] tick failed: {e}")
+            if self.done:
+                break
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.next_delay())
+            except asyncio.TimeoutError:
+                pass
+        logger.info(f"[watch:{self.account_id}] stopped "
+                    f"(outstanding={self.outstanding}, done={self.done})")
+
+
+class FleetWatcher:
+    """Runs an AccountWatch per account; exits when the whole fleet has drained."""
+
+    def __init__(self):
+        self._watches: dict[str, AccountWatch] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._stop = asyncio.Event()
+
+    def add(self, watch: AccountWatch) -> None:
+        self._watches[watch.account_id] = watch
+        self._tasks[watch.account_id] = asyncio.ensure_future(watch.run(self._stop))
+
+    def fleet_outstanding(self) -> int:
+        return sum((w.outstanding or 0) for w in self._watches.values())
+
+    def all_drained(self) -> bool:
+        return all(w.done for w in self._watches.values()) if self._watches else True
+
+    async def wait_drained(self, poll: float = 5.0) -> None:
+        """Block until every account has drained (outstanding == 0)."""
+        while not self.all_drained():
+            await asyncio.sleep(poll)
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+
+
+def _default_steam_factory(user: dict):
+    s = user["steam"]
+    return SteamClient(api_key=s["api_key"], username=s["username"],
+                       password=s["password"], steam_guard=s.get("steam_guard_path"))
+
+
+class LazySteam:
+    """Idempotent lazy Steam login for one account's watch. Logs in only when first
+    needed (a status-5/11 trade), gated by the Steam IP guardrail at login priority,
+    and enforces the pairing guard: the logged-in Steam id MUST equal the account's
+    census-verified Empire steam_id, else it aborts (never accept on the wrong
+    account). On success it attaches the client to the account's TradeBot."""
+
+    def __init__(self, user: dict, bot, expected_steam_id, *, steam_rl=None,
+                 factory=None):
+        self.user = user
+        self.bot = bot
+        self.expected_steam_id = str(expected_steam_id)
+        self.steam_rl = steam_rl
+        self._factory = factory or _default_steam_factory
+        self._done = False
+
+    async def __call__(self) -> None:
+        if self._done:
+            return
+        if self.steam_rl is not None:
+            await self.steam_rl.acquire(STEAM_PRIO_LOGIN)
+        steam = await asyncio.to_thread(self._factory, self.user)
+        got = str(steam.get_steam_id())
+        if got != self.expected_steam_id:
+            raise RuntimeError(
+                f"[watch] Steam pairing mismatch: expected {self.expected_steam_id}, "
+                f"logged in as {got} — refusing to accept on the wrong account")
+        self.bot.steam = steam
+        self._done = True
+        logger.info(f"[watch] Steam session ready for {got}")

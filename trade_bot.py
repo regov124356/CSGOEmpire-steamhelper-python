@@ -144,12 +144,14 @@ class TradeBot:
             return []
         return response.get("data", {}).get("withdrawals", [])
 
-    async def check_once(self) -> "CheckResult":
-        """One matching pass: fetch withdrawals, and if any is actionable (SENT/
+    async def check_once(self, withdrawals: list | None = None) -> "CheckResult":
+        """One matching pass: fetch withdrawals (or use a pre-fetched list, so the
+        fleet watcher's Empire poll isn't repeated), and if any is actionable (SENT/
         DISPUTED = a Steam offer is out / a dispute is open) fetch Steam offers and
         accept-or-dispute them. Returns the raw withdrawals + whether Steam was hit,
         so a caller (the fleet watcher) can drive its own cadence off the full list."""
-        withdrawals = await self._fetch_withdrawals()
+        if withdrawals is None:
+            withdrawals = await self._fetch_withdrawals()
         actionable = [w for w in withdrawals
                       if w.get("status") in ACTIVE_WITHDRAWAL_STATUSES]
         checked_steam = False
