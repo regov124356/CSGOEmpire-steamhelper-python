@@ -1,0 +1,178 @@
+"""Unit tests for the Orchestrator driver (Stage 4b) with fakes.
+Run: python test_orchestrator_run.py"""
+
+import asyncio
+import json
+import time
+
+from orchestrator import Orchestrator, AccountHandle, MIN_POOL_COINCENTS
+
+
+class FakeTip:
+    def __init__(self, ok=True, skipped=False, amount=0, reason=""):
+        self.ok = ok
+        self.skipped = skipped
+        self.amount = amount
+        self.reason = reason
+
+
+class FakeWorld:
+    """A fake fleet: holds balances, moves them on tip, records fill start/stop, and
+    reports an account as capped as soon as its bidder starts (so it rotates at once)."""
+
+    def __init__(self, balances):
+        self.balances = dict(balances)
+        self.tips = []          # (sender, receiver, amount)
+        self.started = []
+        self.stopped = []
+        self.watched = []
+        self.capped = set()
+
+    # ports --------------------------------------------------------------
+    async def tipper(self, sender, receiver):
+        amt = self.balances.get(sender.account_id, 0)
+        if amt < MIN_POOL_COINCENTS:
+            return FakeTip(ok=True, skipped=True, amount=amt)
+        self.balances[receiver.account_id] = self.balances.get(receiver.account_id, 0) + amt
+        self.balances[sender.account_id] = 0
+        self.tips.append((sender.account_id, receiver.account_id, amt))
+        return FakeTip(ok=True, amount=amt)
+
+    async def balance_of(self, h):
+        return self.balances.get(h.account_id, 0)
+
+    async def cap_source(self, h):
+        stopped = h.account_id in self.capped
+        used = 951 if stopped else 10
+        return json.dumps({"used": used, "stopped": stopped, "ts": time.time()})
+
+    def add_watch(self, h):
+        self.watched.append(h.account_id)
+
+    # filler port --------------------------------------------------------
+    async def start(self, h):
+        self.started.append(h.account_id)
+        self.capped.add(h.account_id)      # once filling, report capped -> rotate
+
+    async def stop(self, h):
+        self.stopped.append(h.account_id)
+        self.capped.discard(h.account_id)
+
+
+class NoCapWorld(FakeWorld):
+    async def start(self, h):
+        self.started.append(h.account_id)   # never caps -> only an external stop ends it
+
+    async def stop(self, h):
+        self.stopped.append(h.account_id)
+
+
+class FakeFleet:
+    def __init__(self, outstanding=0):
+        self._out = outstanding
+        self.stopped = False
+        self.drained = False
+
+    def fleet_outstanding(self):
+        return self._out
+
+    async def wait_drained(self, poll=5.0):
+        self.drained = True
+
+    async def stop(self):
+        self.stopped = True
+
+
+def _orch(handles, world, fleet, **kw):
+    return Orchestrator(handles, fleet, tipper=world.tipper,
+                        balance_of=world.balance_of, filler=world,
+                        cap_source=world.cap_source, add_watch=world.add_watch,
+                        sustain=0.0, poll_interval=0.001, **kw)
+
+
+async def test_fill_single_caps_and_drains():
+    world = FakeWorld({"a": 50_000})
+    fleet = FakeFleet()
+    h = AccountHandle("a", empire_user_id=1, free_space=800)
+    await _orch([h], world, fleet).run()
+    assert world.started == ["a"] and world.stopped == ["a"]
+    assert "a" in world.watched                 # active account is watched
+    assert fleet.drained and fleet.stopped       # drained then torn down
+
+
+async def test_rotates_pool_across_accounts():
+    world = FakeWorld({"a": 50_000})             # whole pool starts on a
+    fleet = FakeFleet()
+    ha = AccountHandle("a", 1, free_space=800)
+    hb = AccountHandle("b", 2, free_space=500)
+    await _orch([ha, hb], world, fleet).run()
+    assert world.started == ["a", "b"]           # filled a then b
+    assert world.tips == [("a", "b", 50_000)]     # pool forwarded a -> b on rotation
+    assert world.balances["a"] == 0 and world.balances["b"] == 50_000  # pool moved onto b
+    assert set(world.watched) == {"a", "b"}
+
+
+async def test_stop_before_fill_halts_but_drains():
+    world = FakeWorld({"a": 50_000})
+    fleet = FakeFleet()
+    stop = asyncio.Event(); stop.set()
+    h = AccountHandle("a", 1, free_space=800)
+    await _orch([h], world, fleet, stop=stop).run()
+    assert world.started == []                   # never started filling
+    assert fleet.drained and fleet.stopped        # still drains outstanding trades
+
+
+async def test_external_stop_during_fill():
+    world = NoCapWorld({"a": 50_000})            # would fill forever without a stop
+    fleet = FakeFleet()
+    stop = asyncio.Event()
+    h = AccountHandle("a", 1, free_space=800)
+    orch = _orch([h], world, fleet, stop=stop)
+    task = asyncio.ensure_future(orch.run())
+    await asyncio.sleep(0.02)                     # let it start filling
+    stop.set()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert world.started == ["a"] and world.stopped == ["a"]  # started then stopped
+    assert fleet.drained
+
+
+async def test_dust_pool_skips_fill():
+    world = FakeWorld({"a": 50})                 # < 1 coin after consolidation
+    fleet = FakeFleet()
+    h = AccountHandle("a", 1, free_space=800)
+    await _orch([h], world, fleet).run()
+    assert world.started == []                   # never fills a broke account
+    assert fleet.drained
+
+
+async def test_seeds_watch_for_outstanding_tail():
+    world = FakeWorld({"a": 50_000})
+    fleet = FakeFleet()
+    ha = AccountHandle("a", 1, free_space=800)
+    # b is FULL (free 0 -> not in plan) but has an outstanding buy-now tail to accept
+    hb = AccountHandle("b", 2, free_space=0, outstanding=3)
+    await _orch([ha, hb], world, fleet).run()
+    assert "b" in world.watched                  # tail seeded despite never filling b
+    assert world.started == ["a"]                # only a is fillable
+
+
+async def test_no_fillable_still_drains():
+    world = FakeWorld({})
+    fleet = FakeFleet()
+    hb = AccountHandle("b", 2, free_space=0, outstanding=2)
+    await _orch([hb], world, fleet).run()
+    assert world.started == []
+    assert "b" in world.watched and fleet.drained
+
+
+async def _run():
+    tests = [v for k, v in sorted(globals().items())
+             if k.startswith("test_") and asyncio.iscoroutinefunction(v)]
+    for t in tests:
+        await t()
+        print(f"  ok  {t.__name__}")
+    print(f"\n{len(tests)} passed")
+
+
+if __name__ == "__main__":
+    asyncio.run(_run())

@@ -11,8 +11,12 @@ This module holds the pure decision logic (fill plan, rotation-signal debounce, 
 condition, cap-state parsing); the live driver builds on it. See PLAN_multi_account_fill.md.
 """
 
+import asyncio
 import json
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+
+from logger import logger
 
 # A bidder's cap latch must hold this long before the orchestrator rotates the pool —
 # guards against a transient latch that the resume hysteresis (< resume) would clear
@@ -81,3 +85,156 @@ def is_terminal(remaining: list, pool_coincents: int, *,
     """Stop starting bidders when no fillable account remains OR the pool is spent
     (< 1 coin). (Draining the fleet watcher to 0 outstanding is a separate exit gate.)"""
     return not remaining or pool_coincents < min_pool
+
+
+# ---------------------------------------------------------------------------- #
+# live driver (Stage 4b)
+# ---------------------------------------------------------------------------- #
+@dataclass
+class AccountHandle:
+    """Everything the orchestrator needs about one account, resolved by the census.
+    The heavy resources (persistent Empire client, Steam factory, bidder cfg) are
+    reached through the injected ports, not held here — this stays a plain data record
+    so the driver is testable with fakes. ``ok`` + ``free_space`` drive build_plan;
+    ``outstanding`` decides whether the account is seeded into the fleet watcher."""
+    account_id: str
+    empire_user_id: int
+    free_space: int
+    outstanding: int = 0
+    ok: bool = True
+
+
+class Orchestrator:
+    """Drives the fill-and-rotate lifecycle over a censused fleet.
+
+    Side effects go through injected async ports so the sequencing is unit-testable:
+      - ``tipper(sender, receiver)``  -> TipResult-like (.ok, .skipped, .amount)
+      - ``balance_of(handle)``        -> live balance in coincents
+      - ``filler.start(handle)`` / ``filler.stop(handle)`` -> spawn/stop that account's
+        bidder subprocess + point the inventory-cap publisher at it
+      - ``cap_source(handle)``        -> raw Redis cap-state string (or None)
+      - ``add_watch(handle)``         -> register the account with the fleet watcher
+    ``fleet`` is a FleetWatcher (add / wait_drained / stop / fleet_outstanding).
+
+    Flow: consolidate the whole pool onto each account in most-free-first order, fill it
+    until a sustained cap (or an external stop), rotate to the next; then wait for the
+    fleet watcher to drain every account before returning. ``stop`` (an asyncio.Event)
+    halts starting/continuing fills but still drains outstanding trades."""
+
+    def __init__(self, handles: list, fleet, *, tipper, balance_of, filler,
+                 cap_source, add_watch, stop: asyncio.Event | None = None,
+                 sustain: float = ROTATE_SUSTAIN_SECONDS, poll_interval: float = 10.0,
+                 min_pool: int = MIN_POOL_COINCENTS,
+                 cap_stale_ttl: float = CAP_STATE_STALE_TTL,
+                 now_fn=time.time):
+        self.handles = handles
+        self.fleet = fleet
+        self.tipper = tipper
+        self.balance_of = balance_of
+        self.filler = filler
+        self.cap_source = cap_source
+        self.add_watch = add_watch
+        self.stop = stop or asyncio.Event()
+        self.sustain = sustain
+        self.poll_interval = poll_interval
+        self.min_pool = min_pool
+        self.cap_stale_ttl = cap_stale_ttl
+        self._now = now_fn
+        self._watched: set[str] = set()
+
+    # -- watches ---------------------------------------------------------------
+    def _ensure_watch(self, handle: AccountHandle) -> None:
+        """Register an account with the fleet watcher exactly once. The active account
+        needs it (its buys generate trades to accept); census-discovered tails on other
+        accounts are seeded up front so their late offers/disputes aren't abandoned."""
+        if handle.account_id in self._watched:
+            return
+        self.add_watch(handle)
+        self._watched.add(handle.account_id)
+
+    def _seed_watches(self) -> None:
+        for h in self.handles:
+            if h.outstanding > 0:
+                self._ensure_watch(h)
+
+    # -- pool movement ---------------------------------------------------------
+    async def _consolidate_pool_to(self, target: AccountHandle) -> int:
+        """Tip every OTHER account's balance onto ``target`` so it holds the whole
+        pool, then return target's live balance. In steady single-hop rotation only the
+        just-capped account still holds coins (the rest dust-skip); at a spread cold
+        start this gathers them all. Tips are idempotent (dust-skip), so a mid-tip
+        restart doesn't double-move."""
+        for h in self.handles:
+            if h.account_id == target.account_id:
+                continue
+            try:
+                res = await self.tipper(h, target)
+                if res.ok and not res.skipped:
+                    logger.info(f"[orch] tipped {res.amount/100:.2f} C "
+                                f"{h.account_id} -> {target.account_id}")
+                elif not res.ok:
+                    logger.error(f"[orch] tip {h.account_id} -> {target.account_id} "
+                                 f"failed: {res.reason}")
+            except Exception as e:
+                logger.exception(f"[orch] tip {h.account_id} -> {target.account_id} "
+                                 f"errored: {e}")
+        return await self.balance_of(target)
+
+    # -- fill / rotation -------------------------------------------------------
+    async def _await_cap_or_stop(self, active: AccountHandle) -> str:
+        """Poll the active account's cap state until it is sustainedly capped
+        ('capped') or an external stop is requested ('stop')."""
+        mon = CapMonitor(self.sustain)
+        while True:
+            if self.stop.is_set():
+                return "stop"
+            raw = await self.cap_source(active)
+            now = self._now()
+            stopped, _fresh = parse_cap_state(raw, now, stale_ttl=self.cap_stale_ttl)
+            mon.update(stopped, now)
+            if mon.should_rotate(now):
+                logger.info(f"[orch] {active.account_id} capped (sustained "
+                            f"{self.sustain:.0f}s) — rotating pool")
+                return "capped"
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=self.poll_interval)
+                return "stop"
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        plan = build_plan(self.handles)
+        self._seed_watches()
+        if not plan:
+            logger.info("[orch] no account has free space — nothing to fill")
+        for active in plan:
+            if self.stop.is_set():
+                break
+            pool = await self._consolidate_pool_to(active)
+            if pool < self.min_pool:
+                logger.warning(f"[orch] pool {pool/100:.2f} C < 1 coin after "
+                               f"consolidation onto {active.account_id} — done filling")
+                break
+            self._ensure_watch(active)
+            logger.info(f"[orch] filling {active.account_id} "
+                        f"(free {active.free_space}, pool {pool/100:.2f} C)")
+            await self.filler.start(active)
+            try:
+                outcome = await self._await_cap_or_stop(active)
+            finally:
+                await self.filler.stop(active)
+            if outcome == "stop":
+                logger.info("[orch] stop requested — halting fills, draining trades")
+                break
+        await self._drain_and_exit()
+
+    async def _drain_and_exit(self) -> None:
+        """Keep the fleet watcher accepting until every account reports 0 outstanding,
+        then tear it down. This is the real exit gate — buys made on any account may
+        have Steam offers arrive hours later."""
+        outstanding = self.fleet.fleet_outstanding()
+        logger.info(f"[orch] filling done — draining fleet "
+                    f"(outstanding={outstanding})")
+        await self.fleet.wait_drained()
+        await self.fleet.stop()
+        logger.info("[orch] fleet drained — exiting")
