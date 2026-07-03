@@ -16,9 +16,9 @@ from csfloatclient import CSFloatClient
 from csgoempire_client import CSGOEmpireClient
 from db import DB
 
-from accounts import account_id, empire_rl_key
+from accounts import account_id, empire_rl_key, invcap_snapshot_key
 from bidder_main import run_bidder_process
-from inventory_cap import InventoryCountPublisher
+from inventory_cap import InventoryCountPublisher, state_key as invcap_state_key
 from logger import logger
 from steam_ratelimit import SteamRateLimiter
 from price_bus import PricePublisher
@@ -126,10 +126,13 @@ async def run_all():
         # withdrawals) to Redis so the isolated bidder can enforce the item cap.
         # Main owns the Steam client, so the Steam-side count lives here.
         inv_cap_cfg = data.get("inventory_cap", {})
+        # Per-account snapshot key so the publisher and this account's bidder share one
+        # namespace (harmless with a single account; required once accounts rotate).
+        snap_key = invcap_snapshot_key(acct_id)
         inv_publisher = InventoryCountPublisher(
             steam_client, empire, limiter_redis,
             interval=inv_cap_cfg.get("poll_interval_seconds", 300.0),
-            steam_rl=steam_rl)
+            key=snap_key, steam_rl=steam_rl)
 
         tasks = [
             asyncio.ensure_future(bot.run()),
@@ -150,6 +153,8 @@ async def run_all():
                 # Inventory cap (bidder-enforced) + Telegram creds for its pause/
                 # resume alerts. cfg must be picklable primitives (spawn boundary).
                 "inventory_cap": data.get("inventory_cap", {}),
+                "invcap_snapshot_key": snap_key,
+                "invcap_state_key": invcap_state_key(snap_key),
                 "telegram_token": t_token,
                 "telegram_chat_id": t_chat_id,
             }

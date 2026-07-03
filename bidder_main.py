@@ -73,7 +73,9 @@ async def _run(cfg: dict, stop_event) -> None:
             telegram = Telegram(cfg["telegram_token"], cfg["telegram_chat_id"])
         bidder = BiddingBot(empire=empire, cache=cache,
                             cap_cfg=cfg.get("inventory_cap"), telegram=telegram,
-                            redis=limiter_redis)
+                            redis=limiter_redis,
+                            invcap_key=cfg.get("invcap_snapshot_key"),
+                            invcap_state_key=cfg.get("invcap_state_key"))
         bidder_task = asyncio.ensure_future(bidder.run())
 
         # Watch the cross-process stop flag (sync mp.Event; poll, don't block).

@@ -123,21 +123,31 @@ class BuyResult(Enum):
 
 class BiddingBot:
     def __init__(self, empire: CSGOEmpireClient, cache: PriceCache,
-                 cap_cfg: dict | None = None, telegram=None, redis=None):
+                 cap_cfg: dict | None = None, telegram=None, redis=None,
+                 invcap_key: str | None = None, invcap_state_key: str | None = None):
         self.empire = empire
         # Inventory cap: consulted before every NEW acquisition so the account never
         # hits Steam's ~1000-item limit. The authoritative count is published to
         # Redis by the main process (which owns the Steam client); the bidder reads
         # it here. Defaults are safe if no config is supplied. See
         # PLAN_inventory_cap.md.
+        #
+        # invcap_key / invcap_state_key are per-account in the multi-account run: the
+        # bidder must read the SAME snapshot key its account's publisher writes, and
+        # publish its cap state to the account's state key so the orchestrator's
+        # rotation signal reads the right account. Default (None) -> the single-account
+        # shared keys. See PLAN_multi_account_fill.md.
         cap_cfg = cap_cfg or {}
+        cap_kwargs = {}
+        if invcap_key is not None:
+            cap_kwargs["key"] = invcap_key
         self._cap = InventoryCap(
             redis,
             stop=cap_cfg.get("stop", 950),
             resume=cap_cfg.get("resume", 940),
             poll_interval=cap_cfg.get("bidder_poll_seconds", 5.0),
             stale_ttl=cap_cfg.get("stale_ttl_seconds", 660.0),
-            telegram=telegram)
+            telegram=telegram, state_key=invcap_state_key, **cap_kwargs)
         # In-memory price mirror written by PriceService; read on every auction
         # event instead of hitting the DB on the bidding hot path.
         self.cache = cache
