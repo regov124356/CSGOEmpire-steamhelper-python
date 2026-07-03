@@ -12,6 +12,7 @@ TradeBot owns the business logic and the long-running loops.
 import asyncio
 import random
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -32,6 +33,13 @@ DISPUTE_THRESHOLD_SECONDS = 540
 # handles DST automatically (replaces a hardcoded +1h that was wrong every summer).
 # Needs the tzdata package on Windows (native runs) — it's in requirements.txt.
 LOCAL_TZ = ZoneInfo("Europe/Warsaw")
+
+
+@dataclass
+class CheckResult:
+    """Outcome of one TradeBot.check_once pass, consumed by the fleet watcher."""
+    withdrawals: list = field(default_factory=list)  # ALL withdrawals (every status)
+    checked_steam: bool = False                      # did this pass hit Steam
 
 
 class TradeBot:
@@ -119,25 +127,38 @@ class TradeBot:
         while True:
             logger.info("[offers] checking for new trade offers...")
             try:
-                offers_empire = await self.get_active_withdrawals()
-                if offers_empire:
-                    offers_steam = await self._steam_call(
-                        STEAM_PRIO_OFFERS, self.steam.get_trade_offers, use_webtoken=True)
-                    await self.accept_matching_offers(offers_empire, offers_steam)
+                await self.check_once()
             except Exception as e:
                 logger.exception(f"[offers] check failed: {e}")
             finally:
                 await asyncio.sleep(60 + random.randint(0, 120))
 
-    async def get_active_withdrawals(self) -> list:
+    async def _fetch_withdrawals(self) -> list:
+        """ALL withdrawals from get_active_trades (every status). The fleet watcher
+        needs the full list to compute outstanding-count + nearest-expiry cadence;
+        matching itself only acts on the actionable ones."""
         try:
             response = await self.empire.get_active_trades()
         except CSGOEmpireError as e:
             logger.error(f"[offers] fetch withdrawals failed: {e}")
             return []
+        return response.get("data", {}).get("withdrawals", [])
 
-        withdrawals = response.get("data", {}).get("withdrawals", [])
-        return [w for w in withdrawals if w.get("status") in ACTIVE_WITHDRAWAL_STATUSES]
+    async def check_once(self) -> "CheckResult":
+        """One matching pass: fetch withdrawals, and if any is actionable (SENT/
+        DISPUTED = a Steam offer is out / a dispute is open) fetch Steam offers and
+        accept-or-dispute them. Returns the raw withdrawals + whether Steam was hit,
+        so a caller (the fleet watcher) can drive its own cadence off the full list."""
+        withdrawals = await self._fetch_withdrawals()
+        actionable = [w for w in withdrawals
+                      if w.get("status") in ACTIVE_WITHDRAWAL_STATUSES]
+        checked_steam = False
+        if actionable:
+            offers_steam = await self._steam_call(
+                STEAM_PRIO_OFFERS, self.steam.get_trade_offers, use_webtoken=True)
+            await self.accept_matching_offers(actionable, offers_steam)
+            checked_steam = True
+        return CheckResult(withdrawals=withdrawals, checked_steam=checked_steam)
 
     # ------------------------------------------------------------------ #
     # core matching logic
