@@ -20,6 +20,7 @@ from accounts import account_id, empire_rl_key
 from bidder_main import run_bidder_process
 from inventory_cap import InventoryCountPublisher
 from logger import logger
+from steam_ratelimit import SteamRateLimiter
 from price_bus import PricePublisher
 from price_service import PriceService
 from shared_ratelimit import make_redis
@@ -108,8 +109,13 @@ async def run_all():
                                 shared_key=empire_rl_key(acct_id),
                                 warm_bid_connection=False) as empire, \
             CSFloatClient(api_key_float) as csfloat:
+        # One process-local Steam IP guardrail shared by everything that touches Steam
+        # (TradeBot + the inventory-cap publisher) — protects the shared IP from the
+        # ~6h per-IP 429 block. Steam is main-only, so a single in-process limiter
+        # covers the whole IP. See PLAN_multi_account_fill.md.
+        steam_rl = SteamRateLimiter()
         bot = TradeBot(steam=steam_client, empire=empire, db=db,
-                       telegram=telegram, divider=divider)
+                       telegram=telegram, divider=divider, steam_rl=steam_rl)
         # Publish every refresh to Redis so the isolated bidder reads prices across
         # the process boundary (it seeds its own cache from Redis, then live deltas).
         price_publisher = PricePublisher(host=redis_host, port=redis_port)
@@ -122,7 +128,8 @@ async def run_all():
         inv_cap_cfg = data.get("inventory_cap", {})
         inv_publisher = InventoryCountPublisher(
             steam_client, empire, limiter_redis,
-            interval=inv_cap_cfg.get("poll_interval_seconds", 300.0))
+            interval=inv_cap_cfg.get("poll_interval_seconds", 300.0),
+            steam_rl=steam_rl)
 
         tasks = [
             asyncio.ensure_future(bot.run()),

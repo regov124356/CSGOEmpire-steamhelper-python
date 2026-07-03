@@ -48,16 +48,24 @@ IN_FLIGHT_WITHDRAWAL_STATUSES = frozenset({0, 2, 3, 4, 5, 11})
 # ---------------------------------------------------------------------------- #
 class InventoryCountPublisher:
     def __init__(self, steam, empire, redis, *, interval: float = 300.0,
-                 key: str = REDIS_KEY):
+                 key: str = REDIS_KEY, steam_rl=None):
         self.steam = steam
         self.empire = empire
         self.redis = redis
         self.interval = interval
         self.key = key
+        # Process-local Steam IP guardrail (shared with TradeBot). None -> no throttling.
+        self.steam_rl = steam_rl
 
     async def publish_once(self) -> None:
-        # Steam count is blocking (requests) — off the event loop.
-        steam_total = await asyncio.to_thread(self.steam.count_cs2_items)
+        # Steam count is blocking (requests) — off the event loop, gated by the Steam
+        # IP guardrail when configured.
+        if self.steam_rl is not None:
+            from steam_ratelimit import STEAM_PRIO_INVENTORY
+            steam_total = await self.steam_rl.guard(
+                STEAM_PRIO_INVENTORY, self.steam.count_cs2_items)
+        else:
+            steam_total = await asyncio.to_thread(self.steam.count_cs2_items)
         trades = await self.empire.get_active_trades()
         withdrawals = trades.get("data", {}).get("withdrawals", [])
         pending = sum(1 for w in withdrawals

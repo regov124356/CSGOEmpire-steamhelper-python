@@ -22,6 +22,7 @@ from telegram import Telegram
 from steam_client import SteamClient
 from price_service import CSFLOAT_FEE
 from csgoempire_client import CSGOEmpireClient, CSGOEmpireError, TradeStatus
+from steam_ratelimit import STEAM_PRIO_ACCEPT, STEAM_PRIO_OFFERS
 
 # Withdrawals in these states still need our attention.
 ACTIVE_WITHDRAWAL_STATUSES = (TradeStatus.SENT, TradeStatus.DISPUTED)
@@ -35,12 +36,22 @@ LOCAL_TZ = ZoneInfo("Europe/Warsaw")
 
 class TradeBot:
     def __init__(self, steam: SteamClient, empire: CSGOEmpireClient, db: DB,
-                 telegram: Telegram, divider: float):
+                 telegram: Telegram, divider: float, steam_rl=None):
         self.steam = steam
         self.empire = empire
         self.db = db
         self.telegram = telegram
         self.divider = divider
+        # Process-local Steam IP guardrail (shared with the inventory-cap publisher).
+        # None -> no throttling (kept optional so tests/tools can build a bare TradeBot).
+        self.steam_rl = steam_rl
+
+    async def _steam_call(self, priority: int, fn, *args, **kwargs):
+        """Run a blocking steampy call in a worker thread, gated by the Steam IP
+        guardrail when one is configured (else plain to_thread)."""
+        if self.steam_rl is not None:
+            return await self.steam_rl.guard(priority, fn, *args, **kwargs)
+        return await asyncio.to_thread(lambda: fn(*args, **kwargs))
 
     # ------------------------------------------------------------------ #
     # helpers
@@ -110,8 +121,8 @@ class TradeBot:
             try:
                 offers_empire = await self.get_active_withdrawals()
                 if offers_empire:
-                    offers_steam = await asyncio.to_thread(
-                        self.steam.get_trade_offers, use_webtoken=True)
+                    offers_steam = await self._steam_call(
+                        STEAM_PRIO_OFFERS, self.steam.get_trade_offers, use_webtoken=True)
                     await self.accept_matching_offers(offers_empire, offers_steam)
             except Exception as e:
                 logger.exception(f"[offers] check failed: {e}")
@@ -172,8 +183,8 @@ class TradeBot:
 
                     if so_steamid64 == oe_steamid64 and so_market_hash_name == oe_market_name:
                         try:
-                            accepted = await asyncio.to_thread(
-                                self.steam.accept_trade_offer, so_tradeoffer_id)
+                            accepted = await self._steam_call(
+                                STEAM_PRIO_ACCEPT, self.steam.accept_trade_offer, so_tradeoffer_id)
                         except Exception as err:
                             logger.error(f"[accept] steam offer {so_tradeoffer_id} "
                                          f"({oe_market_name} from {oe_steam_name}) failed: {err}")
@@ -209,7 +220,8 @@ class TradeBot:
 
                         break
                 else:
-                    await asyncio.to_thread(self.steam.decline_trade_offer, so_tradeoffer_id)
+                    await self._steam_call(
+                        STEAM_PRIO_OFFERS, self.steam.decline_trade_offer, so_tradeoffer_id)
                     logger.info(f"[decline] offer {so_tradeoffer_id} from {so_steamid64} "
                                 f"— wants items from us")
                     offers_steam.remove(so)
