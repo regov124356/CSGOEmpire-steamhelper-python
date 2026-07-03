@@ -74,9 +74,14 @@ class AccountRuntime:
         self.snapshot_key = invcap_snapshot_key(self.account_id)
         self.state_key = invcap_state_key(self.snapshot_key)
         self._factory = factory or _default_steam_factory
-        self._steam = None
         self._steam_lock = threading.Lock()
         self._build = asyncio.Lock()
+        # Reuse the census's already-logged-in + pairing-verified session (no second
+        # login). Only a fresh/failed census would leave this None -> lazy login below.
+        pre = getattr(census, "steam", None)
+        self._steam = LockedSteam(pre, self._steam_lock) if pre is not None else None
+        if self._steam is not None:
+            logger.info(f"[fleet] reusing census Steam session for {self.account_id}")
 
     async def get_steam(self):
         """Log in this account's Steam once (serialized fleet-wide, pairing-checked),

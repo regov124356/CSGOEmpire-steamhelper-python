@@ -37,6 +37,10 @@ class AccountCensus:
     free_space: int = 0                  # room to the cap
     outstanding: int = 0                 # trades the watcher must track
     error: str | None = None
+    # The live, already-logged-in + pairing-verified SteamClient from the census, handed
+    # to the runtime so it REUSES this session instead of logging in a second time (see
+    # PLAN_multi_account_fill.md — halves startup logins, avoids login collisions).
+    steam: object = None
 
 
 # ------------------------------------------------------------------ #
@@ -97,7 +101,8 @@ async def census_account(user: dict, *, cap: int = DEFAULT_CAP, redis=None) -> A
             return AccountCensus(
                 acct, ok=True, empire_user_id=empire_user_id, steam_id=empire_steam_id,
                 balance=balance, inventory=inventory, in_flight=in_flight,
-                free_space=free_space(cap, inventory, in_flight), outstanding=outstanding)
+                free_space=free_space(cap, inventory, in_flight), outstanding=outstanding,
+                steam=steam)   # reuse this session in the runtime (no second login)
     except Exception as e:
         return AccountCensus(acct, ok=False, error=repr(e))
 
