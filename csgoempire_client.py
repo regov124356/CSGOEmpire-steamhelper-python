@@ -72,15 +72,24 @@ ENDPOINT_LIMITS: dict[str, tuple[int, float]] = {
     # sweep's own early-stop (M1: stop on no-balance/seller-cap) to avoid failure
     # bursts. A 429 here is account-wide, so throttling it protects every endpoint.
     "POST /trading/deposit/<id>/withdraw": (7, 10.0),   # doc 8/10 success, 2/10 fail
+    # GET /metadata/socket is NOT in the public docs but is throttled HARD server-side
+    # and, on violation, 60s-blocks this endpoint account-wide (Retry-After: 60). It
+    # backs get_metadata (balance reads in tip-confirm + census), so a stray burst would
+    # stall the whole fill. Measured empirically 2026-07-03 (probe, per-account/Bearer):
+    # from a fresh budget 2 back-to-back succeed and the 3rd 429s (~1.5s window), while
+    # 1 req/10s sustains indefinitely (10/10). So it's a ~2-token bucket refilling
+    # >=1/10s. Sit conservatively under that: 2-burst headroom, then 1/10s.
+    "GET /metadata/socket":                (2, 20.0),   # measured: 2 burst ok, 3rd 429s; 1/10s safe
 }
 # Only endpoints we actually call AND that Empire caps below the global limit get
 # a bucket. Omitted because currently unused (add back if wired up, using their
 # documented caps): create_deposit (POST /trading/deposit, 20/10). Everything else
-# we call (auctions, metadata, automation status/token, mark-received, dispute) is
-# documented as global-only, so the global limiter covers it.
+# we call (auctions, automation status/token, mark-received, dispute) is documented
+# as global-only, so the global limiter covers it.
 
-# Endpoints not listed fall back to the global limiter only (e.g. get_metadata,
-# get_active_auctions, mark_as_received, dispute_trade — documented as global).
+# Endpoints not listed fall back to the global limiter only (e.g. get_active_auctions,
+# mark_as_received, dispute_trade — documented as global). Note get_metadata
+# (/metadata/socket) IS listed above: undocumented but throttled hard (measured).
 
 
 class TradeStatus(IntEnum):
