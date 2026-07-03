@@ -30,7 +30,7 @@ from csgoempire_client import CSGOEmpireClient
 from inventory_cap import InventoryCountPublisher, state_key as invcap_state_key
 from logger import logger
 from orchestrator import (Orchestrator, AccountHandle, ROTATE_SUSTAIN_SECONDS)
-from steam_ratelimit import STEAM_PRIO_LOGIN
+from steam_ratelimit import STEAM_PRIO_LOGIN, STEAM_LOGIN_SETTLE
 from tipping import tip_full_balance, balance_coincents
 from trade_bot import TradeBot
 from watcher import AccountWatch, FleetWatcher, HOT_DURATION, _default_steam_factory
@@ -79,14 +79,12 @@ class AccountRuntime:
         self._build = asyncio.Lock()
 
     async def get_steam(self):
-        """Log in this account's Steam once (gated by the IP guardrail, pairing-checked),
+        """Log in this account's Steam once (serialized fleet-wide, pairing-checked),
         returning a lock-wrapped client shared by the publisher and the watcher."""
         async with self._build:
             if self._steam is not None:
                 return self._steam
-            if self.steam_rl is not None:
-                await self.steam_rl.acquire(STEAM_PRIO_LOGIN)
-            raw = await asyncio.to_thread(self._factory, self.user)
+            raw = await self._login_with_retry()
             got = str(raw.get_steam_id())
             if got != self.expected_steam_id:
                 raise RuntimeError(
@@ -96,6 +94,33 @@ class AccountRuntime:
             self._steam = LockedSteam(raw, self._steam_lock)
             logger.info(f"[fleet] Steam session ready for {self.account_id} ({got})")
             return self._steam
+
+    async def _login_with_retry(self, attempts: int = 3, retry_delay: float = 5.0):
+        """Log in under the fleet-wide login mutex so no two accounts log in at once
+        (concurrent logins collide -> steampy KeyError 'refresh_token'). Space logins by
+        STEAM_LOGIN_SETTLE inside the lock, and retry a few times since Steam login can
+        transiently fail even serialized."""
+        lock = self.steam_rl.login_lock if self.steam_rl is not None else None
+        last = None
+        for i in range(1, attempts + 1):
+            if lock is not None:
+                async with lock:
+                    await self.steam_rl.acquire(STEAM_PRIO_LOGIN)
+                    try:
+                        return await asyncio.to_thread(self._factory, self.user)
+                    except Exception as e:
+                        last = e
+                        logger.warning(f"[fleet] Steam login {i}/{attempts} for "
+                                       f"{self.account_id} failed: {e!r}")
+                    finally:
+                        # Space the NEXT login (fleet-wide) — held inside the lock.
+                        await asyncio.sleep(STEAM_LOGIN_SETTLE)
+            else:
+                return await asyncio.to_thread(self._factory, self.user)
+            if i < attempts:
+                await asyncio.sleep(retry_delay)
+        raise RuntimeError(f"[fleet] Steam login failed for {self.account_id} after "
+                           f"{attempts} attempts: {last!r}")
 
 
 class BidderFiller:

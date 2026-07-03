@@ -27,11 +27,20 @@ STEAM_PRIO_LOGIN = 2       # login (rare, startup)
 STEAM_RL_MAX = 5
 STEAM_RL_WINDOW = 20.0
 
+# Steam LOGINS must be serialized fleet-wide, NOT merely rate-limited: two concurrent
+# logins from the same IP collide and steampy fails with KeyError 'refresh_token'
+# (seen live with two watchers logging in at once). The token bucket allows a burst, so
+# it does not serialize — a dedicated lock does. Space logins by this many seconds so
+# Steam settles between them (login attempts are also throttled server-side).
+STEAM_LOGIN_SETTLE = 4.0
+
 
 class SteamRateLimiter:
     def __init__(self, max_requests: int = STEAM_RL_MAX,
                  window: float = STEAM_RL_WINDOW):
         self._rl = _RateLimiter(max_requests, window)
+        # Fleet-wide mutex: only ONE Steam login runs at a time (see STEAM_LOGIN_SETTLE).
+        self.login_lock = asyncio.Lock()
 
     async def acquire(self, priority: int = STEAM_PRIO_OFFERS) -> None:
         await self._rl.acquire(priority)
