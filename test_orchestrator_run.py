@@ -46,8 +46,8 @@ class FakeWorld:
         used = 951 if stopped else 10
         return json.dumps({"used": used, "stopped": stopped, "ts": time.time()})
 
-    def add_watch(self, h):
-        self.watched.append(h.account_id)
+    def add_watch(self, h, hot):
+        self.watched.append((h.account_id, hot))
 
     # filler port --------------------------------------------------------
     async def start(self, h):
@@ -96,7 +96,7 @@ async def test_fill_single_caps_and_drains():
     h = AccountHandle("a", empire_user_id=1, free_space=800)
     await _orch([h], world, fleet).run()
     assert world.started == ["a"] and world.stopped == ["a"]
-    assert "a" in world.watched                 # active account is watched
+    assert ("a", True) in world.watched          # active account watched, hot
     assert fleet.drained and fleet.stopped       # drained then torn down
 
 
@@ -109,7 +109,8 @@ async def test_rotates_pool_across_accounts():
     assert world.started == ["a", "b"]           # filled a then b
     assert world.tips == [("a", "b", 50_000)]     # pool forwarded a -> b on rotation
     assert world.balances["a"] == 0 and world.balances["b"] == 50_000  # pool moved onto b
-    assert set(world.watched) == {"a", "b"}
+    assert {w[0] for w in world.watched} == {"a", "b"}   # both active accounts watched hot
+    assert all(hot for _, hot in world.watched)
 
 
 async def test_stop_before_fill_halts_but_drains():
@@ -152,7 +153,8 @@ async def test_seeds_watch_for_outstanding_tail():
     # b is FULL (free 0 -> not in plan) but has an outstanding buy-now tail to accept
     hb = AccountHandle("b", 2, free_space=0, outstanding=3)
     await _orch([ha, hb], world, fleet).run()
-    assert "b" in world.watched                  # tail seeded despite never filling b
+    assert ("b", False) in world.watched         # tail seeded COLD despite never filling b
+    assert ("a", True) in world.watched          # a filled -> watched hot
     assert world.started == ["a"]                # only a is fillable
 
 
@@ -162,7 +164,7 @@ async def test_no_fillable_still_drains():
     hb = AccountHandle("b", 2, free_space=0, outstanding=2)
     await _orch([hb], world, fleet).run()
     assert world.started == []
-    assert "b" in world.watched and fleet.drained
+    assert ("b", False) in world.watched and fleet.drained
 
 
 async def _run():

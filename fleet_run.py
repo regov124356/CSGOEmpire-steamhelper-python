@@ -1,0 +1,278 @@
+"""Live wiring for the multi-account fill-and-rotate orchestrator (Stage 4c).
+
+Turns the censused fleet into the concrete async ports the Orchestrator drives:
+
+- a persistent per-account Empire client (its own rate-limit budget);
+- ONE bound Steam session per account, shared by the inventory-cap publisher and the
+  fleet watcher and serialized by a threading.Lock (``LockedSteam``) so the count and
+  the accept never touch the same steampy ``requests.Session`` concurrently — lighter on
+  the shared IP than two sessions (the per-IP community-inventory 429 lasts ~6h);
+- a ``BidderFiller`` that, per active account, logs in Steam (also verifying the pairing
+  before any buy), starts the inventory-cap publisher, and spawns the account's isolated
+  bidder subprocess;
+- ``tipper`` / ``balance_of`` / ``cap_source`` readers over the persistent clients + Redis.
+
+``run_fleet`` assembles these, runs the Orchestrator under a stop/force-quit supervisor
+(1st Ctrl+C in main => stop fills + drain the fleet watcher; 2nd => abandon the drain and
+quit), and tears everything down. See PLAN_multi_account_fill.md.
+"""
+
+import asyncio
+import multiprocessing
+import threading
+import time
+from contextlib import AsyncExitStack
+
+from accounts import account_id, empire_rl_key, invcap_snapshot_key
+from bidder_main import run_bidder_process
+from census import run_census
+from csgoempire_client import CSGOEmpireClient
+from inventory_cap import InventoryCountPublisher, state_key as invcap_state_key
+from logger import logger
+from orchestrator import (Orchestrator, AccountHandle, ROTATE_SUSTAIN_SECONDS)
+from steam_ratelimit import STEAM_PRIO_LOGIN
+from tipping import tip_full_balance, balance_coincents
+from trade_bot import TradeBot
+from watcher import AccountWatch, FleetWatcher, HOT_DURATION, _default_steam_factory
+
+
+class LockedSteam:
+    """Transparent proxy that serializes every call to one account's steampy client
+    behind a threading.Lock, so the publisher's inventory count and the watcher's
+    get-offers/accept (each run in a worker thread) never hit the shared
+    ``requests.Session`` at the same time."""
+
+    def __init__(self, steam, lock: threading.Lock):
+        self._steam = steam
+        self._lock = lock
+
+    def __getattr__(self, name):
+        attr = getattr(self._steam, name)
+        if not callable(attr):
+            return attr
+
+        def wrapped(*a, **kw):
+            with self._lock:
+                return attr(*a, **kw)
+
+        return wrapped
+
+
+class AccountRuntime:
+    """Per-account resources: the persistent Empire client + a lazily-logged-in, bound,
+    lock-serialized Steam session. The Steam login is deferred until something actually
+    needs it (the publisher at fill start, or the watcher on a status-5/11 trade)."""
+
+    def __init__(self, user: dict, empire, census, steam_rl, *, factory=None):
+        self.user = user
+        self.account_id = census.account_id
+        self.empire = empire
+        self.empire_user_id = census.empire_user_id
+        self.expected_steam_id = str(census.steam_id)
+        self.census = census
+        self.steam_rl = steam_rl
+        self.snapshot_key = invcap_snapshot_key(self.account_id)
+        self.state_key = invcap_state_key(self.snapshot_key)
+        self._factory = factory or _default_steam_factory
+        self._steam = None
+        self._steam_lock = threading.Lock()
+        self._build = asyncio.Lock()
+
+    async def get_steam(self):
+        """Log in this account's Steam once (gated by the IP guardrail, pairing-checked),
+        returning a lock-wrapped client shared by the publisher and the watcher."""
+        async with self._build:
+            if self._steam is not None:
+                return self._steam
+            if self.steam_rl is not None:
+                await self.steam_rl.acquire(STEAM_PRIO_LOGIN)
+            raw = await asyncio.to_thread(self._factory, self.user)
+            got = str(raw.get_steam_id())
+            if got != self.expected_steam_id:
+                raise RuntimeError(
+                    f"[fleet] Steam pairing mismatch for {self.account_id}: expected "
+                    f"{self.expected_steam_id}, logged in as {got} — refusing to trade "
+                    f"on the wrong account")
+            self._steam = LockedSteam(raw, self._steam_lock)
+            logger.info(f"[fleet] Steam session ready for {self.account_id} ({got})")
+            return self._steam
+
+
+class BidderFiller:
+    """Starts/stops one account's fill: its inventory-cap publisher + isolated bidder
+    subprocess. Only the ACTIVE account has these running; rotating off stops them while
+    the fleet watcher keeps accepting that account's outstanding trades."""
+
+    def __init__(self, runtimes: dict, *, spawn_cfg: dict, redis, steam_rl,
+                 inv_cap_cfg: dict):
+        self.runtimes = runtimes
+        self.spawn_cfg = spawn_cfg
+        self.redis = redis
+        self.steam_rl = steam_rl
+        self.inv_cap_cfg = inv_cap_cfg
+        self._ctx = multiprocessing.get_context("spawn")
+        self._procs: dict = {}        # account_id -> (proc, stop_event)
+        self._publishers: dict = {}   # account_id -> asyncio.Task
+
+    async def start(self, handle) -> None:
+        rt = self.runtimes[handle.account_id]
+        # Steam up front: the publisher needs it to count inventory, and this verifies
+        # the pairing BEFORE the bidder buys anything on this account.
+        steam = await rt.get_steam()
+        pub = InventoryCountPublisher(
+            steam, rt.empire, self.redis,
+            interval=self.inv_cap_cfg.get("poll_interval_seconds", 300.0),
+            key=rt.snapshot_key, steam_rl=self.steam_rl)
+        self._publishers[rt.account_id] = asyncio.ensure_future(pub.run())
+
+        cfg = dict(self.spawn_cfg)
+        cfg.update({
+            "empire_key": rt.user["empire"]["api_key"],
+            "account_id": rt.account_id,
+            "inventory_cap": self.inv_cap_cfg,
+            "invcap_snapshot_key": rt.snapshot_key,
+            "invcap_state_key": rt.state_key,
+        })
+        stop_event = self._ctx.Event()
+        proc = self._ctx.Process(target=run_bidder_process, args=(cfg, stop_event),
+                                 name=f"bidder-{rt.account_id}")
+        proc.start()
+        self._procs[rt.account_id] = (proc, stop_event)
+        logger.info(f"[fleet] bidder spawned for {rt.account_id} (pid {proc.pid})")
+
+    async def stop(self, handle) -> None:
+        await self._stop_id(handle.account_id)
+
+    async def _stop_id(self, aid: str) -> None:
+        pair = self._procs.pop(aid, None)
+        if pair is not None:
+            proc, stop_event = pair
+            stop_event.set()
+            if proc.is_alive():
+                await asyncio.to_thread(proc.join, 30)
+                if proc.is_alive():
+                    proc.terminate()
+            logger.info(f"[fleet] bidder stopped for {aid}")
+        task = self._publishers.pop(aid, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def shutdown_all(self) -> None:
+        """Best-effort teardown of any bidder/publisher still running (force quit)."""
+        for aid in list(self._procs.keys()) + \
+                [a for a in self._publishers if a not in self._procs]:
+            await self._stop_id(aid)
+
+
+def _find_user(users: list, acct_id: str) -> dict:
+    for u in users:
+        if account_id(u) == acct_id:
+            return u
+    raise KeyError(f"no configured user maps to account id {acct_id!r}")
+
+
+def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis, *,
+                db, telegram, divider, steam_rl):
+    """Bind the Orchestrator's async ports to the live runtimes + shared resources."""
+
+    async def tipper(sender, receiver):
+        s = runtimes[sender.account_id]
+        r = runtimes[receiver.account_id]
+        return await tip_full_balance(s.empire, r.empire, r.empire_user_id)
+
+    async def balance_of(handle):
+        return await balance_coincents(runtimes[handle.account_id].empire)
+
+    async def cap_source(handle):
+        return await redis.get(runtimes[handle.account_id].state_key)
+
+    def add_watch(handle, hot):
+        rt = runtimes[handle.account_id]
+        bot = TradeBot(steam=None, empire=rt.empire, db=db, telegram=telegram,
+                       divider=divider, steam_rl=steam_rl)
+
+        async def ensure_steam():
+            bot.steam = await rt.get_steam()
+
+        # Hot = start in the fast-acceptance window (active account); cold = a
+        # census-discovered tail that has been idle, poll it slowly.
+        left_at = time.time() if hot else time.time() - HOT_DURATION - 1
+        fleet.add(AccountWatch(rt.account_id, bot, ensure_steam, left_at=left_at))
+
+    return tipper, balance_of, cap_source, add_watch
+
+
+async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redis,
+                    redis_host: str, redis_port: int, shared_max: int,
+                    main_fallback_max: int, bidder_fallback_max: int,
+                    stop: asyncio.Event, force_quit: asyncio.Event) -> None:
+    """Census the fleet, orchestrate the fill-and-rotate, drain, and tear down.
+
+    Shared infra (db, redis, telegram, price service, Steam guardrail) is built by the
+    caller and passed in; per-account Empire clients are opened here for the run's
+    lifetime. ``stop`` halts starting/continuing fills and drains outstanding trades;
+    ``force_quit`` abandons the drain and quits now."""
+    inv_cap_cfg = data.get("inventory_cap", {})
+    orch_cfg = data.get("orchestrator", {})
+    cap = int(inv_cap_cfg.get("stop", 950))
+
+    census = await run_census(data["users"], cap=cap, redis=limiter_redis)
+    ok = [c for c in census if c.ok]
+    for c in census:
+        if not c.ok:
+            logger.error(f"[fleet] skipping {c.account_id}: {c.error}")
+    if not ok:
+        logger.error("[fleet] no usable account after census — aborting")
+        return
+    logger.info("[fleet] census: " + ", ".join(
+        f"{c.account_id} free={c.free_space} out={c.outstanding} "
+        f"bal={c.balance/100:.2f}C" for c in ok))
+
+    async with AsyncExitStack() as stack:
+        runtimes: dict = {}
+        handles: list = []
+        for c in ok:
+            user = _find_user(data["users"], c.account_id)
+            empire = await stack.enter_async_context(CSGOEmpireClient(
+                user["empire"]["api_key"], redis=limiter_redis, shared_max=shared_max,
+                fallback_max=main_fallback_max, shared_key=empire_rl_key(c.account_id),
+                warm_bid_connection=False))
+            runtimes[c.account_id] = AccountRuntime(user, empire, c, steam_rl)
+            handles.append(AccountHandle(c.account_id, c.empire_user_id, c.free_space,
+                                         outstanding=c.outstanding))
+
+        fleet = FleetWatcher()
+        spawn_cfg = {
+            "shared_max": shared_max,
+            "fallback_max": bidder_fallback_max,
+            "redis_host": redis_host,
+            "redis_port": redis_port,
+            "telegram_token": data.get("telegram", {}).get("token"),
+            "telegram_chat_id": data.get("telegram", {}).get("chat_id"),
+        }
+        filler = BidderFiller(runtimes, spawn_cfg=spawn_cfg, redis=limiter_redis,
+                              steam_rl=steam_rl, inv_cap_cfg=inv_cap_cfg)
+        tipper, balance_of, cap_source, add_watch = _make_ports(
+            runtimes, fleet, filler, limiter_redis,
+            db=db, telegram=telegram, divider=divider, steam_rl=steam_rl)
+
+        orch = Orchestrator(
+            handles, fleet, tipper=tipper, balance_of=balance_of, filler=filler,
+            cap_source=cap_source, add_watch=add_watch, stop=stop,
+            sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
+            poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
+
+        run_task = asyncio.ensure_future(orch.run())
+        fq_task = asyncio.ensure_future(force_quit.wait())
+        try:
+            await asyncio.wait([run_task, fq_task], return_when=asyncio.FIRST_COMPLETED)
+            if force_quit.is_set() and not run_task.done():
+                logger.info("[fleet] force quit — abandoning drain, stopping bidders")
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
+        finally:
+            fq_task.cancel()
+            await asyncio.gather(fq_task, return_exceptions=True)
+            await filler.shutdown_all()
+            await fleet.stop()

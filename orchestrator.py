@@ -143,19 +143,20 @@ class Orchestrator:
         self._watched: set[str] = set()
 
     # -- watches ---------------------------------------------------------------
-    def _ensure_watch(self, handle: AccountHandle) -> None:
+    def _ensure_watch(self, handle: AccountHandle, *, hot: bool) -> None:
         """Register an account with the fleet watcher exactly once. The active account
-        needs it (its buys generate trades to accept); census-discovered tails on other
-        accounts are seeded up front so their late offers/disputes aren't abandoned."""
+        needs it (its buys generate trades to accept) and starts HOT; census-discovered
+        tails on other accounts are seeded up front (their late offers/disputes aren't
+        abandoned) and start COLD."""
         if handle.account_id in self._watched:
             return
-        self.add_watch(handle)
+        self.add_watch(handle, hot)
         self._watched.add(handle.account_id)
 
     def _seed_watches(self) -> None:
         for h in self.handles:
             if h.outstanding > 0:
-                self._ensure_watch(h)
+                self._ensure_watch(h, hot=False)      # tails start cold
 
     # -- pool movement ---------------------------------------------------------
     async def _consolidate_pool_to(self, target: AccountHandle) -> int:
@@ -215,7 +216,7 @@ class Orchestrator:
                 logger.warning(f"[orch] pool {pool/100:.2f} C < 1 coin after "
                                f"consolidation onto {active.account_id} — done filling")
                 break
-            self._ensure_watch(active)
+            self._ensure_watch(active, hot=True)      # active account: prompt acceptance
             logger.info(f"[orch] filling {active.account_id} "
                         f"(free {active.free_space}, pool {pool/100:.2f} C)")
             await self.filler.start(active)
