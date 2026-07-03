@@ -179,20 +179,33 @@ class TradeBot:
                                          f"({oe_market_name} from {oe_steam_name}) failed: {err}")
                             break
 
-                        if accepted:
-                            logger.info(f"[accept] steam offer {so_tradeoffer_id} from "
-                                        f"{oe_steam_name} ({so_steamid64}) — {oe_market_name} accepted")
-                            tasks.append(asyncio.create_task(self._mark_received_safe(
-                                oe_item_id, so_tradeoffer_id, oe_tradeoffer_id, so_market_hash_name, oe_steam_name, so_steamid64)))
-                            await self._record_purchase(
-                                asset_id=so_asset_id, market_name=oe_market_name,
-                                total_value=oe_total_value, seller_id=int(oe_steamid64),
-                                seller_name=oe_steam_name, profile_url=oe_profile_url,
-                                empire_tradeoffer_id=oe_tradeoffer_id,
-                                steam_tradeoffer_id=int(so_tradeoffer_id),
-                                empire_created_at=oe_created_at,
-                                empire_confirmed_at=oe_updated_at)
-                            offers_steam.remove(so)
+                        # steampy returns the raw Steam JSON with NO success check. A
+                        # successful accept carries a 'tradeid'; a failed one (e.g. a
+                        # second accept of an already-delivered asset) returns a *truthy*
+                        # error dict like {'strError': '... (28)'}. Gate strictly on
+                        # 'tradeid' so a failed accept never triggers mark-received
+                        # (releasing payment) or a phantom purchase record.
+                        if not (isinstance(accepted, dict) and accepted.get("tradeid")):
+                            reason = (accepted.get("strError")
+                                      if isinstance(accepted, dict) else accepted)
+                            logger.error(f"[accept] steam offer {so_tradeoffer_id} "
+                                         f"({oe_market_name} from {oe_steam_name}) NOT accepted: "
+                                         f"{reason!r} — skipping mark-received/record")
+                            break
+
+                        logger.info(f"[accept] steam offer {so_tradeoffer_id} from "
+                                    f"{oe_steam_name} ({so_steamid64}) — {oe_market_name} accepted")
+                        tasks.append(asyncio.create_task(self._mark_received_safe(
+                            oe_item_id, so_tradeoffer_id, oe_tradeoffer_id, so_market_hash_name, oe_steam_name, so_steamid64)))
+                        await self._record_purchase(
+                            asset_id=so_asset_id, market_name=oe_market_name,
+                            total_value=oe_total_value, seller_id=int(oe_steamid64),
+                            seller_name=oe_steam_name, profile_url=oe_profile_url,
+                            empire_tradeoffer_id=oe_tradeoffer_id,
+                            steam_tradeoffer_id=int(so_tradeoffer_id),
+                            empire_created_at=oe_created_at,
+                            empire_confirmed_at=oe_updated_at)
+                        offers_steam.remove(so)
 
                         break
                 else:
