@@ -42,21 +42,21 @@ GOOD = Resp(200, {"success": 1, "assets": [1, 2, 3]})
 
 def test_transient_500_then_success():
     sc = _client([Resp(500), GOOD])
-    data = sc._fetch_inventory_page("u/730/2")
+    data = sc._fetch_inventory_page("u/730/2", 2)
     assert data["assets"] == [1, 2, 3]
     assert sc._session.calls == 2              # retried once
 
 
 def test_success_false_then_true():
     sc = _client([Resp(200, {"success": 0}), GOOD])
-    data = sc._fetch_inventory_page("u/730/16")
+    data = sc._fetch_inventory_page("u/730/16", 16)
     assert data["success"] == 1
     assert sc._session.calls == 2
 
 
 def test_network_error_then_success():
     sc = _client([ConnectionError("boom"), GOOD])
-    data = sc._fetch_inventory_page("u/730/2")
+    data = sc._fetch_inventory_page("u/730/2", 2)
     assert data["assets"] == [1, 2, 3]
 
 
@@ -64,7 +64,7 @@ def test_all_attempts_fail_raises():
     sc = _client([Resp(500), Resp(500), Resp(500), Resp(500)])
     raised = False
     try:
-        sc._fetch_inventory_page("u/730/2")
+        sc._fetch_inventory_page("u/730/2", 2)
     except RuntimeError as e:
         raised = True
         assert "failed after" in str(e)

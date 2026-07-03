@@ -128,7 +128,7 @@ class SteamClient(SteampyClient):
     _INV_RETRIES = 4
     _INV_RETRY_BACKOFF = 1.5   # seconds, multiplied by attempt
 
-    def _fetch_inventory_page(self, url: str) -> dict:
+    def _fetch_inventory_page(self, url: str, ctx) -> dict:
         last = None
         for attempt in range(1, self._INV_RETRIES + 1):
             try:
@@ -147,11 +147,11 @@ class SteamClient(SteampyClient):
             except Exception as e:   # network / decode — retry
                 last = repr(e)
             if attempt < self._INV_RETRIES:
-                logger.warning(f"[steam-inv] {url.split('/730/')[-1]} attempt "
+                logger.warning(f"[steam-inv] ctx {ctx} attempt "
                                f"{attempt}/{self._INV_RETRIES} failed ({last}) — retrying")
                 time.sleep(self._INV_RETRY_BACKOFF * attempt)
-        raise RuntimeError(f"steam inventory fetch failed after {self._INV_RETRIES} "
-                           f"attempts: {last}")
+        raise RuntimeError(f"steam inventory ctx {ctx} fetch failed after "
+                           f"{self._INV_RETRIES} attempts: {last}")
 
     def count_cs2_items(self, contexts=CS2_INVENTORY_CONTEXTS) -> int:
         """Total physical CS2 items across the inventory contexts that count toward
@@ -166,11 +166,14 @@ class SteamClient(SteampyClient):
         for ctx in contexts:
             start = None
             while True:
+                # count=1000: Steam's per-account CS2 cap is 1000 items, so one page
+                # always covers a context — no point asking for more (smaller pages also
+                # tend to 500 less on this flaky endpoint).
                 url = (f"https://steamcommunity.com/inventory/{steam_id}/730/{ctx}"
-                       f"?l=english&count=2000")
+                       f"?l=english&count=1000")
                 if start:
                     url += f"&start_assetid={start}"
-                data = self._fetch_inventory_page(url)
+                data = self._fetch_inventory_page(url, ctx)
                 total += len(data.get("assets", []))
                 if data.get("more_items"):
                     start = data.get("last_assetid")
