@@ -68,7 +68,12 @@ def sort_census(results: list) -> list:
 # ------------------------------------------------------------------ #
 # live census
 # ------------------------------------------------------------------ #
-async def census_account(user: dict, *, cap: int = DEFAULT_CAP, redis=None) -> AccountCensus:
+async def census_account(user: dict, *, cap: int = DEFAULT_CAP, redis=None,
+                         empire=None) -> AccountCensus:
+    """Census one account. If ``empire`` is given, use that persistent client (so its
+    metadata read shares the SAME per-account rate-limit bucket as the run's later
+    tip/balance reads — avoids a startup 429 from census + runtime double-reading the
+    tightly-limited /metadata/socket). Otherwise open an ephemeral client (standalone)."""
     acct = account_id(user)
     try:
         steam = SteamClient(api_key=user["steam"]["api_key"],
@@ -77,34 +82,41 @@ async def census_account(user: dict, *, cap: int = DEFAULT_CAP, redis=None) -> A
                             steam_guard=user["steam"].get("steam_guard_path"))
         steam_login_id = steam.get_steam_id()
 
+        if empire is not None:
+            return await _census_with_client(user, acct, steam, steam_login_id, empire, cap)
         async with CSGOEmpireClient(user["empire"]["api_key"], redis=redis,
                                     shared_key=empire_rl_key(acct),
-                                    warm_bid_connection=False) as empire:
-            meta = await empire.get_metadata()
-            u = meta["user"]
-            empire_user_id = int(u["id"])
-            empire_steam_id = str(u["steam_id"])
-            balance = int(u.get("balance", 0))
-
-            if not pairing_ok(empire_steam_id, steam_login_id):
-                return AccountCensus(
-                    acct, ok=False, empire_user_id=empire_user_id, steam_id=empire_steam_id,
-                    error=(f"pairing mismatch: Empire steam_id {empire_steam_id} != "
-                           f"Steam login {steam_login_id}"))
-
-            trades = await empire.get_active_trades()
-            wds = trades.get("data", {}).get("withdrawals", [])
-            in_flight = count_statuses(wds, IN_FLIGHT_WITHDRAWAL_STATUSES)
-            outstanding = count_statuses(wds, OUTSTANDING_WITHDRAWAL_STATUSES)
-
-            inventory = await asyncio.to_thread(steam.count_cs2_items)
-            return AccountCensus(
-                acct, ok=True, empire_user_id=empire_user_id, steam_id=empire_steam_id,
-                balance=balance, inventory=inventory, in_flight=in_flight,
-                free_space=free_space(cap, inventory, in_flight), outstanding=outstanding,
-                steam=steam)   # reuse this session in the runtime (no second login)
+                                    warm_bid_connection=False) as own_empire:
+            return await _census_with_client(user, acct, steam, steam_login_id,
+                                             own_empire, cap)
     except Exception as e:
         return AccountCensus(acct, ok=False, error=repr(e))
+
+
+async def _census_with_client(user, acct, steam, steam_login_id, empire, cap) -> AccountCensus:
+    meta = await empire.get_metadata()
+    u = meta["user"]
+    empire_user_id = int(u["id"])
+    empire_steam_id = str(u["steam_id"])
+    balance = int(u.get("balance", 0))
+
+    if not pairing_ok(empire_steam_id, steam_login_id):
+        return AccountCensus(
+            acct, ok=False, empire_user_id=empire_user_id, steam_id=empire_steam_id,
+            error=(f"pairing mismatch: Empire steam_id {empire_steam_id} != "
+                   f"Steam login {steam_login_id}"))
+
+    trades = await empire.get_active_trades()
+    wds = trades.get("data", {}).get("withdrawals", [])
+    in_flight = count_statuses(wds, IN_FLIGHT_WITHDRAWAL_STATUSES)
+    outstanding = count_statuses(wds, OUTSTANDING_WITHDRAWAL_STATUSES)
+
+    inventory = await asyncio.to_thread(steam.count_cs2_items)
+    return AccountCensus(
+        acct, ok=True, empire_user_id=empire_user_id, steam_id=empire_steam_id,
+        balance=balance, inventory=inventory, in_flight=in_flight,
+        free_space=free_space(cap, inventory, in_flight), outstanding=outstanding,
+        steam=steam)   # reuse this session in the runtime (no second login)
 
 
 async def run_census(users: list, *, cap: int = DEFAULT_CAP, redis=None) -> list:

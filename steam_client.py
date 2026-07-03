@@ -121,13 +121,46 @@ class SteamClient(SteampyClient):
         The token is kept live by __getattribute__'s _ensure_session hook."""
         return self._access_token
 
+    # Steam's community inventory endpoint frequently returns a transient 500/429 or a
+    # 200-with-success:false. A single failure would go stale -> the bidder fail-safe
+    # blocks ALL buying, so retry a few times (blocking sleep; we're in a worker thread)
+    # before giving up and letting the snapshot go stale.
+    _INV_RETRIES = 4
+    _INV_RETRY_BACKOFF = 1.5   # seconds, multiplied by attempt
+
+    def _fetch_inventory_page(self, url: str) -> dict:
+        last = None
+        for attempt in range(1, self._INV_RETRIES + 1):
+            try:
+                resp = self._session.get(url, timeout=30)
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    last = f"HTTP {resp.status_code}"
+                else:
+                    resp.raise_for_status()
+                    data = resp.json()
+                    # 200 with success:false = throttled/transient; trusting it would
+                    # UNDER-count (unsafe: the cap thinks there's room). Empty inventory
+                    # legitimately returns success:1 with no assets.
+                    if data.get("success"):
+                        return data
+                    last = f"success={data.get('success')!r}"
+            except Exception as e:   # network / decode — retry
+                last = repr(e)
+            if attempt < self._INV_RETRIES:
+                logger.warning(f"[steam-inv] {url.split('/730/')[-1]} attempt "
+                               f"{attempt}/{self._INV_RETRIES} failed ({last}) — retrying")
+                time.sleep(self._INV_RETRY_BACKOFF * attempt)
+        raise RuntimeError(f"steam inventory fetch failed after {self._INV_RETRIES} "
+                           f"attempts: {last}")
+
     def count_cs2_items(self, contexts=CS2_INVENTORY_CONTEXTS) -> int:
         """Total physical CS2 items across the inventory contexts that count toward
         Steam's 1000-item limit. CS2 (appid 730) splits items across TWO contexts —
         2 and 16 — and BOTH count toward the cap (Empire's inventory API only sees
         context 2, so it badly undercounts). Storage Unit *contents* are not listed
         here (a unit shows as one item), so they correctly don't count. Paginates via
-        start_assetid. Blocking (requests) — call via asyncio.to_thread."""
+        start_assetid. Retries transient Steam errors per page. Blocking (requests) —
+        call via asyncio.to_thread."""
         steam_id = self.get_steam_id()
         total = 0
         for ctx in contexts:
@@ -137,17 +170,7 @@ class SteamClient(SteampyClient):
                        f"?l=english&count=2000")
                 if start:
                     url += f"&start_assetid={start}"
-                resp = self._session.get(url, timeout=30)
-                resp.raise_for_status()
-                data = resp.json()
-                # Steam can return HTTP 200 with success:false (throttled / transient)
-                # and no assets. Trusting that would UNDER-count (the unsafe direction:
-                # the cap would think there's room). Raise so the publisher keeps the
-                # last good snapshot and the bidder fails safe on staleness. An empty
-                # inventory legitimately returns success:1 with no assets (total 0).
-                if not data.get("success"):
-                    raise RuntimeError(
-                        f"steam inventory ctx {ctx} returned success={data.get('success')!r}")
+                data = self._fetch_inventory_page(url)
                 total += len(data.get("assets", []))
                 if data.get("more_items"):
                     start = data.get("last_assetid")

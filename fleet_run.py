@@ -25,7 +25,7 @@ from contextlib import AsyncExitStack
 
 from accounts import account_id, empire_rl_key, invcap_snapshot_key
 from bidder_main import run_bidder_process
-from census import run_census
+from census import census_account, sort_census
 from csgoempire_client import CSGOEmpireClient
 from inventory_cap import InventoryCountPublisher, state_key as invcap_state_key
 from logger import logger
@@ -247,28 +247,44 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
     orch_cfg = data.get("orchestrator", {})
     cap = int(inv_cap_cfg.get("stop", 950))
 
-    census = await run_census(data["users"], cap=cap, redis=limiter_redis)
-    ok = [c for c in census if c.ok]
-    for c in census:
-        if not c.ok:
-            logger.error(f"[fleet] skipping {c.account_id}: {c.error}")
-    if not ok:
-        logger.error("[fleet] no usable account after census — aborting")
-        return
-    logger.info("[fleet] census: " + ", ".join(
-        f"{c.account_id} free={c.free_space} out={c.outstanding} "
-        f"bal={c.balance/100:.2f}C" for c in ok))
-
     async with AsyncExitStack() as stack:
+        # Open a persistent Empire client per configured user FIRST, then census THROUGH
+        # it — so census's metadata read and the run's later tip/balance reads share ONE
+        # per-account rate-limit bucket. Census + a fresh runtime client double-reading
+        # the tightly-limited /metadata/socket was 429-ing the whole account for 65s.
+        user_empires: list = []   # (user, persistent empire client)
+        for user in data["users"]:
+            aid = account_id(user)
+            empire = await stack.enter_async_context(CSGOEmpireClient(
+                user["empire"]["api_key"], redis=limiter_redis, shared_max=shared_max,
+                fallback_max=main_fallback_max, shared_key=empire_rl_key(aid),
+                warm_bid_connection=False))
+            user_empires.append((user, empire))
+
+        census: list = []
+        for user, empire in user_empires:
+            census.append(await census_account(user, cap=cap, redis=limiter_redis,
+                                               empire=empire))
+        census = sort_census(census)
+
+        ok = [c for c in census if c.ok]
+        for c in census:
+            if not c.ok:
+                logger.error(f"[fleet] skipping {c.account_id}: {c.error}")
+        if not ok:
+            logger.error("[fleet] no usable account after census — aborting")
+            return
+        logger.info("[fleet] census: " + ", ".join(
+            f"{c.account_id} free={c.free_space} out={c.outstanding} "
+            f"bal={c.balance/100:.2f}C" for c in ok))
+
+        empire_by_acct = {account_id(u): e for u, e in user_empires}
         runtimes: dict = {}
         handles: list = []
         for c in ok:
             user = _find_user(data["users"], c.account_id)
-            empire = await stack.enter_async_context(CSGOEmpireClient(
-                user["empire"]["api_key"], redis=limiter_redis, shared_max=shared_max,
-                fallback_max=main_fallback_max, shared_key=empire_rl_key(c.account_id),
-                warm_bid_connection=False))
-            runtimes[c.account_id] = AccountRuntime(user, empire, c, steam_rl)
+            runtimes[c.account_id] = AccountRuntime(
+                user, empire_by_acct[c.account_id], c, steam_rl)
             handles.append(AccountHandle(c.account_id, c.empire_user_id, c.free_space,
                                          outstanding=c.outstanding))
 
