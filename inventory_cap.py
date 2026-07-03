@@ -35,6 +35,14 @@ from logger import logger
 
 REDIS_KEY = "empire:invcap:snapshot"  # JSON {"base": int, "ts": epoch_seconds}
 
+
+def state_key(snapshot_key: str) -> str:
+    """Redis key for the bidder's published cap STATE (used/stopped), derived from the
+    per-account snapshot key. The orchestrator reads it to detect a sustained cap and
+    rotate the pool. Distinct from the snapshot key (which carries the main-published
+    base count the bidder consumes)."""
+    return f"{snapshot_key}:state"
+
 # Withdrawal statuses meaning "item won on Empire but NOT yet in the Steam
 # inventory" — each reserves a future slot, so count it on top of the physical
 # Steam count. Delivered (1/6/13) already show up in the Steam count; dead ones
@@ -92,7 +100,7 @@ class InventoryCountPublisher:
 class InventoryCap:
     def __init__(self, redis, *, stop: int = 950, resume: int = 940,
                  poll_interval: float = 5.0, stale_ttl: float = 660.0,
-                 telegram=None, key: str = REDIS_KEY):
+                 telegram=None, key: str = REDIS_KEY, state_key: str | None = None):
         if resume >= stop:
             raise ValueError(f"resume ({resume}) must be < stop ({stop})")
         self.redis = redis
@@ -102,12 +110,16 @@ class InventoryCap:
         self.stale_ttl = stale_ttl
         self.telegram = telegram
         self.key = key
+        # Where to publish this bidder's cap STATE for the orchestrator's rotation
+        # signal. None -> don't publish (single-account run doesn't rotate).
+        self.state_key = state_key
 
         self._base = 0
         self._snapshot_ts = 0.0          # publisher epoch of the last read snapshot
         self._last_ts_seen = 0.0         # to detect a fresh snapshot (reset delta)
         self._pending_delta = 0          # local buys since the last fresh snapshot
         self._stopped = False            # hysteresis latch
+        self._last_used = 0              # last computed used(), for state publishing
         self._stale_warned = False
         self._alert_tasks: set[asyncio.Task] = set()
 
@@ -132,9 +144,20 @@ class InventoryCap:
         while True:
             try:
                 await self.refresh()
+                await self._publish_state()
             except Exception as e:
                 logger.error(f"[invcap] snapshot read failed: {e} — may go stale")
             await asyncio.sleep(self.poll_interval)
+
+    async def _publish_state(self) -> None:
+        """Publish the last-known cap state (used + hysteresis latch) so the
+        orchestrator can detect a sustained cap and rotate the pool. Uses the value
+        cached by the most recent ``allow_new`` — no hot-path I/O. No-op if no
+        ``state_key`` (single-account run)."""
+        if self.state_key is None:
+            return
+        await self.redis.set(self.state_key, json.dumps(
+            {"used": self._last_used, "stopped": self._stopped, "ts": time.time()}))
 
     # ------------------------------------------------------------------ #
     # accounting + gate
@@ -164,6 +187,7 @@ class InventoryCap:
         self._stale_warned = False
 
         u = self.used(winning_bids_held)
+        self._last_used = u          # cache for the orchestrator's state publish (no hot-path I/O)
         if self._stopped:
             if u < self.resume:
                 self._stopped = False
