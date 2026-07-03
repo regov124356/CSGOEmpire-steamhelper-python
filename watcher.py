@@ -25,6 +25,13 @@ ACTIONABLE_STATUSES = frozenset({5, 11})
 PRESEND_STATUSES = frozenset({0, 2, 3, 4})
 # Still-tracked (not terminal): pre-send + actionable + ambiguous ERROR(-1).
 OUTSTANDING_STATUSES = frozenset(PRESEND_STATUSES | ACTIONABLE_STATUSES | {-1})
+# Only a SENT (5) withdrawal still carries a dispute DEADLINE to beat: TradeBot files a
+# dispute within DISPUTE_THRESHOLD of its expiry, and only if it isn't already disputed.
+# An already-DISPUTED (11) withdrawal has no deadline left (dispute filed, resolution is
+# server-side), so it must NOT drag the cadence tight — a dispute-only account polls at
+# its normal tier (a cold tail stays 30 min; the active bidder stays hot on its own tier,
+# since the floor only ever tightens, never slows).
+DISPUTE_DEADLINE_STATUSES = frozenset({5})
 
 # --- cadence constants -----------------------------------------------------------
 HOT_DURATION = 33 * 60      # after a bidder leaves, poll hot for this long
@@ -49,11 +56,14 @@ def outstanding_count(withdrawals) -> int:
 
 
 def nearest_expiry(withdrawals):
-    """Soonest ``metadata.expires_at`` (epoch seconds) among OUTSTANDING withdrawals,
-    or None. Drives the dispute-deadline cadence floor."""
+    """Soonest ``metadata.expires_at`` (epoch seconds) among withdrawals that still have
+    a dispute DEADLINE — i.e. SENT (5), NOT already-disputed (11) nor pre-send. Or None.
+    Drives the dispute-deadline cadence floor; an account whose only outstanding items
+    are disputes (11) therefore returns None here and polls at its normal tier (a
+    non-bidding tail = cold 30 min)."""
     expiries = []
     for w in withdrawals:
-        if w.get("status") not in OUTSTANDING_STATUSES:
+        if w.get("status") not in DISPUTE_DEADLINE_STATUSES:
             continue
         exp = (w.get("metadata") or {}).get("expires_at")
         if exp is not None:

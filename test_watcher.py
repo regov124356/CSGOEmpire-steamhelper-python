@@ -32,11 +32,14 @@ def test_outstanding_count():
     assert outstanding_count(wds) == 3                # 3, 5, -1
 
 
-def test_nearest_expiry_ignores_terminal():
-    wds = [_wd(13, 100), _wd(5, 500), _wd(3, 300)]    # 13 terminal -> ignored
-    assert nearest_expiry(wds) == 300
-    assert nearest_expiry([_wd(6, 100)]) is None      # only terminal -> None
-    assert nearest_expiry([_wd(3)]) is None           # no expires_at -> None
+def test_nearest_expiry_only_sent():
+    # Only SENT (5) carries a dispute deadline. Terminal (13), pre-send (3) and an
+    # already-DISPUTED (11) item are all ignored by the floor.
+    wds = [_wd(13, 100), _wd(5, 500), _wd(3, 300), _wd(11, 200)]
+    assert nearest_expiry(wds) == 500                 # only the SENT one counts
+    assert nearest_expiry([_wd(11, 100), _wd(11, 50)]) is None  # dispute-only -> no floor
+    assert nearest_expiry([_wd(6, 100)]) is None      # terminal -> None
+    assert nearest_expiry([_wd(5)]) is None           # SENT but no expires_at -> None
 
 
 def test_delay_no_expiry():
