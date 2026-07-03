@@ -51,10 +51,12 @@ async def _run(cfg: dict, stop_event) -> None:
     # keys as main): the combined main+bidder rate obeys one account-wide budget
     # and a 429 in either process pauses both. On a Redis error the client falls
     # back to a local per-process budget (fallback_max).
+    from accounts import empire_rl_key
     limiter_redis = make_redis(cfg["redis_host"], cfg["redis_port"])
     async with CSGOEmpireClient(cfg["empire_key"], redis=limiter_redis,
                                 shared_max=cfg["shared_max"],
-                                fallback_max=cfg["fallback_max"]) as empire:
+                                fallback_max=cfg["fallback_max"],
+                                shared_key=empire_rl_key(cfg["account_id"])) as empire:
         subscriber = PriceSubscriber(cache, host=cfg["redis_host"],
                                      port=cfg["redis_port"])
         # Seed the full price snapshot before bidding so we aren't blind.

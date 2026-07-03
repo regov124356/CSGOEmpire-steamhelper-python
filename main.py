@@ -16,6 +16,7 @@ from csfloatclient import CSFloatClient
 from csgoempire_client import CSGOEmpireClient
 from db import DB
 
+from accounts import account_id, empire_rl_key
 from bidder_main import run_bidder_process
 from inventory_cap import InventoryCountPublisher
 from logger import logger
@@ -46,6 +47,10 @@ async def run_all():
     # bidder.
     data = load_config()
     user = select_user(data["users"])
+    # Stable per-account id (namespaces the Empire rate-limit budget etc.). With one
+    # account this is just a longer, per-account Redis key; it enables multi-account
+    # isolation without changing single-account behaviour. See PLAN_multi_account_fill.md.
+    acct_id = account_id(user)
 
     api_key_float = user["float"]["api_key"]
     api_key_steam = user["steam"]["api_key"]
@@ -100,6 +105,7 @@ async def run_all():
     async with CSGOEmpireClient(bearer_auth, redis=limiter_redis,
                                 shared_max=SHARED_RL_MAX,
                                 fallback_max=MAIN_FALLBACK_MAX,
+                                shared_key=empire_rl_key(acct_id),
                                 warm_bid_connection=False) as empire, \
             CSFloatClient(api_key_float) as csfloat:
         bot = TradeBot(steam=steam_client, empire=empire, db=db,
@@ -129,6 +135,7 @@ async def run_all():
             stop_event = ctx.Event()
             cfg = {
                 "empire_key": bearer_auth,
+                "account_id": acct_id,
                 "shared_max": SHARED_RL_MAX,
                 "fallback_max": BIDDER_FALLBACK_MAX,
                 "redis_host": redis_host,
