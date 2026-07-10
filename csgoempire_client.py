@@ -319,7 +319,8 @@ class CSGOEmpireClient:
         # after startup lands on a hot connection instead of paying a cold TLS
         # handshake (the startup spike seen in the isolated-bidder test).
         try:
-            await self._request("GET", WARM_PATH, priority=PRIORITY_WARM, bid=True)
+            await self._request("GET", WARM_PATH, priority=PRIORITY_WARM,
+                                bid=True, quiet=True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -331,7 +332,8 @@ class CSGOEmpireClient:
                 await asyncio.sleep(WARM_CHECK)
                 if time.monotonic() - self._last_bid_activity >= WARM_IDLE:
                     await self._request("GET", WARM_PATH,
-                                        priority=PRIORITY_WARM, bid=True)
+                                        priority=PRIORITY_WARM, bid=True,
+                                        quiet=True)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -435,7 +437,8 @@ class CSGOEmpireClient:
                        json: Optional[Any] = None,
                        fail_fast_429: bool = False,
                        priority: int = PRIORITY_NORMAL,
-                       bid: bool = False) -> Any:
+                       bid: bool = False,
+                       quiet: bool = False) -> Any:
         url = f"{self.base_url}{path}"
         params = self._clean_params(params)
         # Bids (and the warmer that keeps it hot) go out on the dedicated bid
@@ -493,8 +496,9 @@ class CSGOEmpireClient:
 
                     if resp.status >= 500:
                         text = await resp.text()
-                        logger.error(f"[http] {resp.status} on {method} {path} "
-                                     f"(attempt {attempt}) — {str(text)[:300]}")
+                        (logger.debug if quiet else logger.error)(
+                            f"[http] {resp.status} on {method} {path} "
+                            f"(attempt {attempt}) — {str(text)[:300]}")
                         if attempt >= self.max_retries:
                             raise CSGOEmpireError(
                                 f"Server error {resp.status} on {method} {path}",
@@ -515,8 +519,9 @@ class CSGOEmpireClient:
                     return data
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                logger.error(f"[http] network error on {method} {path} "
-                             f"(attempt {attempt}): {err}")
+                (logger.debug if quiet else logger.error)(
+                    f"[http] network error on {method} {path} "
+                    f"(attempt {attempt}): {err!r}")
                 if attempt >= self.max_retries:
                     raise CSGOEmpireError(
                         f"Network error on {method} {path}: {err}") from err
