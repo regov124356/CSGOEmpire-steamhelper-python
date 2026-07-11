@@ -1,5 +1,9 @@
 """Unit tests for orchestrator.py pure logic (Stage 4a). Run: python test_orchestrator.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import json
 
 from orchestrator import (build_plan, parse_cap_state, CapMonitor, is_terminal,

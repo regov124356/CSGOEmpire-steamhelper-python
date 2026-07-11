@@ -1,5 +1,9 @@
 """Unit tests for accounts.py (Stage 0). Run: python test_accounts.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 from accounts import account_id, empire_rl_key, invcap_snapshot_key
 
 

@@ -1,6 +1,10 @@
 """Retry resilience for count_cs2_items page fetch (transient Steam 500 / success:false).
 Run: python test_steam_inventory.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 from steam_client import SteamClient
 
 

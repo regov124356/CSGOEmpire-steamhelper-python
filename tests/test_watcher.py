@@ -1,5 +1,9 @@
 """Unit tests for watcher.py pure logic (Stage 3a). Run: python test_watcher.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 from watcher import (is_outstanding, needs_steam, outstanding_count, nearest_expiry,
                      next_poll_delay, ACTIONABLE_STATUSES, OUTSTANDING_STATUSES,
                      HOT_INTERVAL, COLD_INTERVAL, DISPUTE_INTERVAL, MIN_SLEEP)

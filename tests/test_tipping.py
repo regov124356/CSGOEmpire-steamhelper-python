@@ -1,6 +1,10 @@
 """Unit tests for tipping.py with fake Empire clients (no network, no real coins).
 Run: python test_tipping.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 
 from tipping import tip_amount_and_confirm, tip_full_balance, MIN_TIP_COINCENTS

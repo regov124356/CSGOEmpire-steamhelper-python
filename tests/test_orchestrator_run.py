@@ -1,6 +1,10 @@
 """Unit tests for the Orchestrator driver (Stage 4b) with fakes.
 Run: python test_orchestrator_run.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 import json
 import time

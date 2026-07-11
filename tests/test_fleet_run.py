@@ -4,6 +4,10 @@ Subprocess spawning isn't exercised here (that's integration); this covers the p
 wiring: LockedSteam serialization, AccountRuntime lazy login + pairing guard, _find_user,
 and the ports _make_ports builds (tip/balance/cap-state/add_watch)."""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 import json
 import threading

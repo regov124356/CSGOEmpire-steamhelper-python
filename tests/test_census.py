@@ -1,5 +1,9 @@
 """Unit tests for census.py pure helpers (Stage 1). Run: python test_census.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 from census import (AccountCensus, free_space, count_statuses, pairing_ok,
                     sort_census, OUTSTANDING_WITHDRAWAL_STATUSES)
 from inventory_cap import IN_FLIGHT_WITHDRAWAL_STATUSES

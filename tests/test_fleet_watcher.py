@@ -1,6 +1,10 @@
 """Unit tests for AccountWatch + FleetWatcher (Stage 3c) with fakes.
 Run: python test_fleet_watcher.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 import time
 

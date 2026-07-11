@@ -1,5 +1,9 @@
 """Tests for the process-local Steam IP guardrail. Run: python test_steam_ratelimit.py"""
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 import time
 

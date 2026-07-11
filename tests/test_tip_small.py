@@ -4,6 +4,10 @@ NET-ZERO: tips 1 coin A->B, confirms, then tips 1 coin B->A to restore.
 Run: python test_tip_small.py
 """
 
+import os as _os, sys as _sys  # test-path bootstrap: put repo root on sys.path
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
 import asyncio
 
 from accounts import account_id, empire_rl_key, fetch_empire_user_id
