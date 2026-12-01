@@ -20,6 +20,17 @@ CREATE TABLE IF NOT EXISTS sellers (
     profile_url text
 );
 
+-- One row per trading account; id = accounts.account_id(user) (sanitised Steam
+-- username), the same value TradeBot carries as `label`. TradeBot upserts its own
+-- row (DB.ensure_account) before the first purchase write, so no seed is needed.
+-- Mirrors db/migrate_2026-07-31_accounts.sql for existing databases.
+CREATE TABLE IF NOT EXISTS accounts (
+    id            text PRIMARY KEY,
+    steam_id      bigint UNIQUE,   -- known once we log in / read CSFloat /me
+    csfloat_user  text,            -- CSFloat username, for cross-checking a key
+    note          text
+);
+
 CREATE TABLE IF NOT EXISTS purchased_skins (
     asset_id              bigint PRIMARY KEY,
     item_id               int REFERENCES items(id) ON DELETE CASCADE,
@@ -32,5 +43,10 @@ CREATE TABLE IF NOT EXISTS purchased_skins (
     steam_tradeoffer_id   bigint,         -- accepted Steam offer id (null for pre-migration rows)
     purchased_date        timestamp,      -- naive UTC: acceptance time
     empire_created_at     timestamp,      -- naive UTC: Empire trade created_at (null pre-migration)
-    empire_confirmed_at   timestamp       -- naive UTC: Empire trade updated_at (null pre-migration)
+    empire_confirmed_at   timestamp,      -- naive UTC: Empire trade updated_at (null pre-migration)
+    account_id            text REFERENCES accounts(id)  -- buying account (null pre-2026-07-31)
 );
+
+-- The sell report's hot path: "newest purchases of this item on this account".
+CREATE INDEX IF NOT EXISTS purchased_skins_account_item_date_idx
+    ON purchased_skins (account_id, item_id, purchased_date DESC);

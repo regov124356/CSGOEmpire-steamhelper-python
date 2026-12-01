@@ -207,6 +207,79 @@ async def test_no_fillable_still_drains():
     assert ("b", False) in world.watched and fleet.drained
 
 
+class LiveTrackingFleet(FakeFleet):
+    """FakeFleet that knows which accounts still have a live watch."""
+
+    def __init__(self, live=()):
+        super().__init__()
+        self.live = set(live)
+
+    def is_watching(self, account_id):
+        return account_id in self.live
+
+
+async def test_drained_tail_rewatched_when_it_becomes_active():
+    # b is a census tail (seeded cold), whose watch later finished (not live) by the
+    # time the pool rotates onto it -> it must get a FRESH watch, not run unwatched.
+    world = FakeWorld({"a": 50_000})
+    fleet = LiveTrackingFleet(live=())                  # every seeded watch has died
+    ha = AccountHandle("a", 1, free_space=800, balance=50_000)
+    hb = AccountHandle("b", 2, free_space=500, balance=0, outstanding=3)
+    await _orch([ha, hb], world, fleet).run()
+    assert ("b", False) in world.watched                # seeded cold tail
+    assert ("b", True) in world.watched                 # re-added hot when activated
+
+
+async def test_live_watch_not_duplicated():
+    world = FakeWorld({"a": 50_000})
+    fleet = LiveTrackingFleet(live={"a", "b"})
+    ha = AccountHandle("a", 1, free_space=800, balance=50_000)
+    hb = AccountHandle("b", 2, free_space=500, balance=0, outstanding=3)
+    await _orch([ha, hb], world, fleet).run()
+    assert [w for w in world.watched if w[0] == "b"] == [("b", False)]
+
+
+class FailStartWorld(FakeWorld):
+    async def start(self, h):
+        self.started.append(h.account_id)
+        raise RuntimeError("steam login failed")
+
+
+async def test_failed_fill_start_unpins_and_stops():
+    world = FailStartWorld({"a": 50_000})
+    fleet = FakeFleet()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    raised = False
+    try:
+        await _orch([h], world, fleet).run()
+    except RuntimeError:
+        raised = True
+    assert raised                                       # crash still surfaces
+    assert world.stopped == ["a"]                       # partial start torn down
+    assert world.deactivated == ["a"]                   # watch unpinned -> can drain
+
+
+class FlakyCapWorld(FakeWorld):
+    def __init__(self, balances):
+        super().__init__(balances)
+        self.cap_calls = 0
+
+    async def cap_source(self, h):
+        self.cap_calls += 1
+        if self.cap_calls == 1:
+            raise ConnectionError("redis blip")
+        return await super().cap_source(h)
+
+
+async def test_cap_read_error_does_not_abort():
+    world = FlakyCapWorld({"a": 50_000})
+    fleet = FakeFleet()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    await _orch([h], world, fleet).run()
+    assert world.cap_calls >= 2                         # retried after the blip
+    assert fleet.drained and world.stopped == ["a"]
+
+
 async def _run():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and asyncio.iscoroutinefunction(v)]

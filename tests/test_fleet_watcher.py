@@ -100,6 +100,32 @@ async def test_fleet_empty_is_drained():
     assert fw.all_drained() is True                     # no accounts -> drained
 
 
+async def test_fleet_readd_after_done_replaces_dead_watch():
+    fw = FleetWatcher()
+    w1, _ = _watch([[]])                                # tail drains on first tick
+    fw.add(w1)
+    await asyncio.sleep(0.05)
+    assert w1.done and fw.is_watching("acc") is False   # old watch finished for good
+    w2, _ = _watch([[{"status": 2}]] * 50)              # same account becomes active
+    w2.active = True
+    fw.add(w2)
+    await asyncio.sleep(0.05)
+    assert fw.is_watching("acc") is True                # a live watch again
+    assert fw.all_drained() is False
+    await fw.stop()
+
+
+async def test_fleet_readd_while_live_is_ignored():
+    fw = FleetWatcher()
+    w1, _ = _watch([[{"status": 2}]] * 50)
+    fw.add(w1)
+    await asyncio.sleep(0.02)
+    w2, _ = _watch([[]])
+    fw.add(w2)                                          # must not start a second watch
+    assert fw._watches["acc"] is w1
+    await fw.stop()
+
+
 class FakeSteamClient:
     def __init__(self, steam_id):
         self._id = steam_id

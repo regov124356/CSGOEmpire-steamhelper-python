@@ -34,6 +34,77 @@ DISPUTE_THRESHOLD_SECONDS = 540
 # Needs the tzdata package on Windows (native runs) — it's in requirements.txt.
 LOCAL_TZ = ZoneInfo("Europe/Warsaw")
 
+# Empire keeps its own copy of our Steam access token (trading automation). Push a new
+# one this long BEFORE Empire's copy expires. Deliberately below
+# steam_client.REFRESH_MARGIN (300s): by the time we ask, SteamClient already treats its
+# own token as stale and re-logs in, so we push a NEW token instead of the dying one.
+EMPIRE_TOKEN_REFRESH_MARGIN = 240
+EMPIRE_TOKEN_MAX_SLEEP = 3600     # re-check at least hourly
+EMPIRE_TOKEN_RECHECK = 60         # right after a push, confirm Empire took it
+EMPIRE_TOKEN_ERROR_BACKOFF = 300  # on an API error / unexpected response
+
+
+def _parse_token_expiry(value) -> float | None:
+    """Empire's access_token_expires_at as epoch seconds (ISO string or a number)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+async def refresh_empire_token_once(empire, get_token, log, *, now_fn=time.time) -> float:
+    """One pass of keeping Empire's copy of our Steam access token alive. Pushes a fresh
+    token when Empire has none or its copy expires within EMPIRE_TOKEN_REFRESH_MARGIN.
+    ``get_token`` is an async callable returning the current Steam access token.
+    Returns how many seconds to sleep before the next pass."""
+    status = await empire.get_automation_status()
+    if not isinstance(status, dict) or not status.get("success"):
+        log.warning(f"[token] automation status not ok: {status!r}")
+        return EMPIRE_TOKEN_ERROR_BACKOFF
+    data = status.get("data") or {}
+    has_token = bool(data.get("has_access_token"))
+    expiry = _parse_token_expiry(data.get("access_token_expires_at"))
+    now = now_fn()
+    if has_token:
+        if expiry is None:
+            return EMPIRE_TOKEN_MAX_SLEEP          # token present, expiry unknown
+        left = expiry - now
+        if left > EMPIRE_TOKEN_REFRESH_MARGIN:
+            return min(left - EMPIRE_TOKEN_REFRESH_MARGIN, EMPIRE_TOKEN_MAX_SLEEP)
+
+    token = await get_token()
+    result = await empire.update_access_token(token)
+    if isinstance(result, dict) and result.get("success"):
+        log.info("[token] Steam access token refreshed on Empire")
+    else:
+        log.error(f"[token] update failed: {result!r}")
+    return EMPIRE_TOKEN_RECHECK
+
+
+async def empire_token_loop(empire, get_token, log) -> None:
+    """Forever: keep Empire's copy of the Steam access token fresh (see
+    refresh_empire_token_once). Errors are logged and retried; only cancellation ends it."""
+    while True:
+        try:
+            delay = await refresh_empire_token_once(empire, get_token, log)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.exception(f"[token] refresh failed: {e!r}")
+            delay = EMPIRE_TOKEN_ERROR_BACKOFF
+        await asyncio.sleep(delay)
+
 
 @dataclass
 class CheckResult:
@@ -113,34 +184,10 @@ class TradeBot:
     # loop: keep the Steam access token fresh on Empire
     # ------------------------------------------------------------------ #
     async def update_automation_loop(self) -> None:
-        while True:
-            try:
-                status = await self.empire.get_automation_status()
-                if status.get('success'):
-                    data = status.get('data', {})
+        async def get_token():
+            return await asyncio.to_thread(self.steam.get_access_token)
 
-                    if not data.get('has_access_token', False):
-                        token = await asyncio.to_thread(self.steam.get_access_token)
-                        result = await self.empire.update_access_token(token)
-                        if not result.get('success'):
-                            self.log.error(f"[token] update failed: {result}")
-                        else:
-                            self.log.info("[token] Steam access token refreshed on Empire")
-                        await asyncio.sleep(60)
-                        continue
-
-                    expires_at = data.get('access_token_expires_at')
-                    if expires_at:
-                        expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-                        wait = (expiry - datetime.now(timezone.utc)).total_seconds()
-                        if wait > 0:
-                            await asyncio.sleep(wait + 1)
-                            continue
-
-                await asyncio.sleep(60)
-            except Exception as e:
-                self.log.exception(f"[token] automation loop error: {e}")
-                await asyncio.sleep(60)
+        await empire_token_loop(self.empire, get_token, self.log)
 
     # ------------------------------------------------------------------ #
     # loop: match incoming Steam offers to Empire withdrawals

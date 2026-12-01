@@ -163,8 +163,25 @@ class FleetWatcher:
         self._stop = asyncio.Event()
 
     def add(self, watch: AccountWatch) -> None:
+        """Start watching an account. Re-adding an account whose previous watch already
+        finished (drained -> done, task exited) replaces it with the new one; re-adding
+        one that is still running is ignored, so an account never has two watches
+        accepting the same offers."""
+        if self.is_watching(watch.account_id):
+            logger.warning(f"[fleet] {watch.account_id} already has a live watch — "
+                           f"not adding a second one")
+            return
         self._watches[watch.account_id] = watch
         self._tasks[watch.account_id] = asyncio.ensure_future(watch.run(self._stop))
+
+    def is_watching(self, account_id: str) -> bool:
+        """True while the account has a live watch (task still running, not done). A
+        drained tail's watch exits for good, so the account must be re-added before it
+        can accept offers again (e.g. when the pool later rotates onto it)."""
+        task = self._tasks.get(account_id)
+        watch = self._watches.get(account_id)
+        return (task is not None and not task.done()
+                and watch is not None and not watch.done)
 
     def fleet_outstanding(self) -> int:
         return sum((w.outstanding or 0) for w in self._watches.values())

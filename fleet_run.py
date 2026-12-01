@@ -21,6 +21,7 @@ import asyncio
 import multiprocessing
 import threading
 import time
+import traceback
 from contextlib import AsyncExitStack
 
 from accounts import account_id, empire_rl_key, invcap_snapshot_key
@@ -32,7 +33,7 @@ from logger import logger
 from orchestrator import (Orchestrator, AccountHandle, ROTATE_SUSTAIN_SECONDS)
 from steam_ratelimit import STEAM_PRIO_LOGIN, STEAM_LOGIN_SETTLE
 from tipping import tip_full_balance, balance_coincents
-from trade_bot import TradeBot
+from trade_bot import TradeBot, empire_token_loop
 from watcher import AccountWatch, FleetWatcher, HOT_DURATION, _default_steam_factory
 
 
@@ -195,6 +196,56 @@ class BidderFiller:
             await self._stop_id(aid)
 
 
+def _token_getter(rt: "AccountRuntime", steam_rl):
+    """Async callable returning this account's current Steam access token for Empire.
+    Reading it can trigger a Steam re-login (SteamClient refreshes a near-expiry token
+    on access), so it runs under the fleet-wide login mutex + login priority: two
+    accounts re-logging in at once collide (steampy KeyError 'refresh_token')."""
+    async def get_token():
+        steam = await rt.get_steam()
+        if steam_rl is None:
+            return await asyncio.to_thread(steam.get_access_token)
+        async with steam_rl.login_lock:
+            await steam_rl.acquire(STEAM_PRIO_LOGIN)
+            return await asyncio.to_thread(steam.get_access_token)
+    return get_token
+
+
+async def _drain_after_crash(exc: BaseException, fleet, filler, telegram,
+                             force_quit: asyncio.Event) -> None:
+    """The orchestrator died with an exception. Make it loud (log + Telegram), stop all
+    buying, then KEEP the fleet watcher accepting/disputing until every account drains
+    (or a second Ctrl+C) — tearing the watchers down right away would leave every
+    outstanding trade unattended."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    logger.error(f"[fleet] orchestrator crashed — stopping bidders, draining "
+                 f"trades:\n{tb}")
+    await filler.shutdown_all()
+    if telegram is not None:
+        # Awaited (bounded) rather than fire-and-forget: if the fleet is already
+        # drained run_fleet returns at once and a background send would be cancelled.
+        # The per-account watches are their own tasks and keep accepting meanwhile.
+        try:
+            await asyncio.wait_for(telegram.send_message(
+                f"⚠️ Fleet orchestrator crashed: {exc!r}\n"
+                f"Buying stopped; still accepting trades until drained. "
+                f"Restart the bot."), timeout=60)
+        except Exception as e:
+            logger.error(f"[fleet] crash alert not sent: {e!r}")
+    drain = asyncio.ensure_future(fleet.wait_drained())
+    fq = asyncio.ensure_future(force_quit.wait())
+    try:
+        await asyncio.wait([drain, fq], return_when=asyncio.FIRST_COMPLETED)
+        if drain.done():
+            logger.info("[fleet] fleet drained after orchestrator crash")
+        else:
+            logger.info("[fleet] force quit — abandoning post-crash drain")
+    finally:
+        for t in (drain, fq):
+            t.cancel()
+        await asyncio.gather(drain, fq, return_exceptions=True)
+
+
 def _find_user(users: list, acct_id: str) -> dict:
     for u in users:
         if account_id(u) == acct_id:
@@ -331,6 +382,13 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
             sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
             poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
 
+        # Keep every account's Steam access token alive on Empire for the whole run
+        # (bidding, filling and the drain). Was TradeBot.run()'s job in the old
+        # single-account main; the fleet only calls check_once, so it ran nowhere.
+        token_tasks = [asyncio.ensure_future(empire_token_loop(
+                           rt.empire, _token_getter(rt, steam_rl),
+                           logger.prefixed(f"token:{aid}")))
+                       for aid, rt in runtimes.items()]
         run_task = asyncio.ensure_future(orch.run())
         fq_task = asyncio.ensure_future(force_quit.wait())
         try:
@@ -339,8 +397,13 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
                 logger.info("[fleet] force quit — abandoning drain, stopping bidders")
                 run_task.cancel()
                 await asyncio.gather(run_task, return_exceptions=True)
+            elif run_task.done() and not run_task.cancelled() \
+                    and run_task.exception() is not None:
+                await _drain_after_crash(run_task.exception(), fleet, filler,
+                                         telegram, force_quit)
         finally:
-            fq_task.cancel()
-            await asyncio.gather(fq_task, return_exceptions=True)
+            for t in (fq_task, *token_tasks):
+                t.cancel()
+            await asyncio.gather(fq_task, *token_tasks, return_exceptions=True)
             await filler.shutdown_all()
             await fleet.stop()

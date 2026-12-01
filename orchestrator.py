@@ -150,12 +150,20 @@ class Orchestrator:
 
     # -- watches ---------------------------------------------------------------
     def _ensure_watch(self, handle: AccountHandle, *, hot: bool) -> None:
-        """Register an account with the fleet watcher exactly once. Census-discovered
-        tails are seeded up front (COLD); the active account is (also) ensured before it
-        fills. HOT/COLD pinning while active is handled separately by activate/deactivate,
-        so this only creates the watch."""
+        """Make sure the account has a LIVE watch. Census-discovered tails are seeded up
+        front (COLD); the active account is (also) ensured before it fills. HOT/COLD
+        pinning while active is handled separately by activate/deactivate, so this only
+        creates the watch.
+
+        A seeded tail that drains to 0 outstanding finishes its watch for good. If the
+        pool later rotates onto that account, the old watch is dead — re-add a fresh one,
+        otherwise the account would buy for its whole fill with nothing accepting its
+        Steam offers or filing disputes."""
         if handle.account_id in self._watched:
-            return
+            is_watching = getattr(self.fleet, "is_watching", None)
+            if is_watching is None or is_watching(handle.account_id):
+                return
+            logger.info(f"[orch] {handle.account_id} watch had finished — re-adding")
         self.add_watch(handle, hot)
         self._watched.add(handle.account_id)
 
@@ -211,7 +219,14 @@ class Orchestrator:
         while True:
             if self.stop.is_set():
                 return "stop"
-            raw = await self.cap_source(active)
+            try:
+                raw = await self.cap_source(active)
+            except Exception as e:
+                # A Redis blip must not abort the whole run. No reading = unknown
+                # state, which never triggers a rotation; try again next poll.
+                logger.warning(f"[orch] cap state read for {active.account_id} "
+                               f"failed: {e!r} — retrying next poll")
+                raw = None
             now = self._now()
             stopped, _fresh = parse_cap_state(raw, now, stale_ttl=self.cap_stale_ttl)
             mon.update(stopped, now)
@@ -245,8 +260,11 @@ class Orchestrator:
                 self.activate_watch(active)           # pin HOT for the whole fill
             logger.info(f"[orch] filling {active.account_id} "
                         f"(free {active.free_space}, pool {pool/100:.2f} C)")
-            await self.filler.start(active)
             try:
+                # Inside the try: if start fails half-way (Steam login, pairing check)
+                # the finally still stops whatever did start and unpins the watch, so
+                # the account can drain instead of staying pinned active forever.
+                await self.filler.start(active)
                 outcome = await self._await_cap_or_stop(active)
             finally:
                 await self.filler.stop(active)
