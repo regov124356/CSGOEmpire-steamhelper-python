@@ -123,6 +123,79 @@ class DB:
         )
         return await self._run(query, (market_hash_name,), fetch="one")
 
+    async def get_tracked_names(self) -> set[str]:
+        """Every market_hash_name we track. Unlike check_item_prices this does not
+        require a price row, so an item we bought but never priced still counts."""
+        rows = await self._run("SELECT market_hash_name FROM items", fetch="all")
+        return {r[0] for r in rows}
+
+    async def get_locked_pipeline(self, hold_days: int = 7) -> list[tuple]:
+        """Stock still inside the Steam trade hold, as
+        ``(market_hash_name, account_id, qty, avg_float, first_unlock, last_unlock)``.
+
+        Unlike anything cost-basis related, this needs no assumption about what was
+        sold: an item bought inside the hold window CANNOT have been transferred, so
+        every such purchase is still ours. That makes it the one exact number here.
+
+        The release time is ``purchased_date + hold``, rounded UP to the next full
+        hour -- Steam does that rounding (a 18:57:07 buy released at 19:00:00), and
+        without it an item reads as sellable up to an hour early.
+        """
+        query = (
+            "WITH p AS ("
+            "  SELECT i.market_hash_name AS name, ps.account_id,"
+            "         ps.purchase_price_float AS price,"
+            "         date_trunc('hour', ps.purchased_date + make_interval(days => $1))"
+            "           + CASE WHEN date_trunc('hour', ps.purchased_date"
+            "                                  + make_interval(days => $1))"
+            "                       < ps.purchased_date + make_interval(days => $1)"
+            "                  THEN interval '1 hour' ELSE interval '0' END AS unlock_at"
+            "  FROM purchased_skins ps JOIN items i ON ps.item_id = i.id"
+            "  WHERE ps.purchase_price_float IS NOT NULL"
+            # Prune the scan: nothing older than the hold can still be locked.
+            "    AND ps.purchased_date > (now() at time zone 'utc')"
+            "        - make_interval(days => $1 + 1)"
+            ") "
+            "SELECT name, account_id, count(*), avg(price), min(unlock_at), max(unlock_at) "
+            "FROM p WHERE unlock_at > (now() at time zone 'utc') "
+            "GROUP BY name, account_id ORDER BY name, account_id"
+        )
+        return await self._run(query, (hold_days,), fetch="all")
+
+    async def get_cost_basis(self, market_hash_name: str, window_from, window_to
+                             ) -> tuple | None:
+        """Average realised cost for one item, as
+        ``(avg_float, samples, source)``, or None when we never bought it.
+
+        ``avg_float`` is ``purchase_price_float`` (see trade_bot.from_empire_to_
+        float_converter: ``coins * divider / 0.98``), i.e. the CSFloat LIST price
+        that returns what we paid -- the 2% fee is already baked in, so it compares
+        directly against a listing price with no further adjustment.
+
+        Falls back down a chain when the requested window has no purchases: the
+        window, then the last 30 days, then all history. ``source`` says which one
+        answered, so the caller can show what the number is standing on.
+        """
+        query = (
+            "WITH scoped AS ("
+            "  SELECT ps.purchase_price_float AS p, ps.purchased_date AS d"
+            "  FROM purchased_skins ps JOIN items i ON ps.item_id = i.id"
+            "  WHERE i.market_hash_name = $1 AND ps.purchase_price_float IS NOT NULL"
+            "), ranked AS ("
+            "  SELECT 1 AS rank, 'window' AS source, AVG(p) AS avg_float,"
+            "         COUNT(*) AS samples FROM scoped WHERE d > $2 AND d < $3"
+            "  UNION ALL "
+            "  SELECT 2, '30d', AVG(p), COUNT(*) FROM scoped"
+            "    WHERE d > (now() at time zone 'utc') - interval '30 days'"
+            "  UNION ALL "
+            "  SELECT 3, 'all', AVG(p), COUNT(*) FROM scoped"
+            ") "
+            "SELECT avg_float, samples, source FROM ranked "
+            "WHERE samples > 0 ORDER BY rank LIMIT 1"
+        )
+        return await self._run(query, (market_hash_name, window_from, window_to),
+                               fetch="one")
+
     async def update_items_prices(self, id: int, price_empire: float,
                                   price_float: float) -> None:
         query = (

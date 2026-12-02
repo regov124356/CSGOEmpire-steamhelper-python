@@ -45,6 +45,7 @@ Prompts to select a user from `config.json`.
 | `csfloatclient.py` | `CSFloatClient` — CSFloat REST API + adaptive (header-driven) rate limit + retry |
 | `trade_bot.py` | `TradeBot` — buying logic: match/accept Steam offers, mark received, dispute, record |
 | `price_service.py` | `PriceService` — CSFloat price math + continuous DB refresh loop |
+| `sell_report.py` | Report what to sell our CSFloat inventory for (`sell_report.bat`); dry-run by default, `--execute` creates real CSFloat listings |
 | `bidding_bot.py` | `BiddingBot` — Empire auction websocket + bid strategy |
 | `db.py` | `DB` — async (off-loop) SQL Server data layer |
 | `telegram.py` | `Telegram` — notifications |
@@ -61,7 +62,21 @@ in BiddingBot, not the client; etc.
 |-----|------|------|------------|
 | Empire REST | `csgoempire.io/api/v2` | `Authorization: Bearer <key>` | global 120 req / 60s per key (docs conflict: README says /10s — we use safer /60s) + per-endpoint caps (bid 20/10s, trades 3/10s, …); any 429 = 60s block |
 | Empire WS | `wss://trade.csgoempire.com` (namespace `/trade`, path `/s/`) | `identify` with `socket_token`/`socket_signature` from `/metadata/socket` | — |
-| CSFloat REST | `csfloat.com/api/v1` | `Authorization: <key>` | per-endpoint, via `x-ratelimit-*` headers: `/listings` 200/h, `/listings/{id}/buy-orders` 20/60s |
+| CSFloat REST | `csfloat.com/api/v1` | `Authorization: <key>` | per-endpoint, via `x-ratelimit-*` headers — see table below |
+
+CSFloat buckets, as measured from the response headers (2026-07-31):
+
+| Endpoint | Limit | Window | Used by |
+|----------|-------|--------|---------|
+| `GET /listings` | 200 | 1 h | PriceService, sell_report |
+| `GET /listings/{id}/buy-orders` | 20 | 60 s | PriceService |
+| `POST /buy-orders/similar-orders` | 200 | 1 h | sell_report |
+| `GET /me/inventory` | 120 | ~23 h | sell_report |
+| `GET /me`, `GET /users/{id}/stall` | 50000 | 18 h | sell_report |
+
+Each path is its own bucket (`similar-orders` and `/listings` report different
+reset instants), so sell_report never competes with the price loop's 20/60s cap.
+`/me/inventory` is the scarce one — it is the call worth caching if anything polls.
 
 Notes:
 - Empire REST domain is `.io` (chosen); the websocket host is `trade.csgoempire.com`.
