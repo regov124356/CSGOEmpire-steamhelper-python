@@ -485,8 +485,18 @@ def _check_write(request) -> None:
         raise web.HTTPForbidden(text="foreign origin")
 
 
+@web.middleware
+async def _no_cache(request, handler):
+    """Make the browser revalidate the static page/JS/CSS on every load, so a
+    dashboard update shows up on a normal refresh (no stale app.js from cache)."""
+    resp = await handler(request)
+    if not request.path.startswith("/api/") and request.path != "/ws":
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 def make_app(dash: Dashboard) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_no_cache])
     routes = web.RouteTableDef()
 
     @routes.get("/")
