@@ -38,6 +38,11 @@ from trade_bot import TradeBot, empire_token_loop
 from watcher import AccountWatch, FleetWatcher, HOT_DURATION, _default_steam_factory
 
 
+# Empire throttles GET /metadata/socket to ~2 per 20s per account (server-side,
+# shared by main and the bidder process); wait this long after main's last read.
+METADATA_WINDOW = 21.0
+
+
 class LockedSteam:
     """Transparent proxy that serializes every call to one account's steampy client
     behind a threading.Lock, so the publisher's inventory count and the watcher's
@@ -75,6 +80,10 @@ class AccountRuntime:
         # Last-known balance in coincents (census, then tips / live reads) — shown
         # on the dashboard for accounts that aren't bidding (no metadata polling).
         self.known_balance = getattr(census, "balance", None)
+        # When main last hit GET /metadata/socket for this account (census just did,
+        # via this same client). The bidder's socket auth needs that endpoint too,
+        # and Empire allows only ~2 per 20s per account across BOTH processes.
+        self.metadata_reads: list[float] = [time.time()]
         self.steam_rl = steam_rl
         self.snapshot_key = invcap_snapshot_key(self.account_id)
         self.state_key = invcap_state_key(self.snapshot_key)
@@ -87,6 +96,20 @@ class AccountRuntime:
         self._steam = LockedSteam(pre, self._steam_lock) if pre is not None else None
         if self._steam is not None:
             logger.info(f"[fleet] reusing census Steam session for {self.account_id}")
+
+    def note_metadata(self, n: int = 1) -> None:
+        now = time.time()
+        self.metadata_reads = [t for t in self.metadata_reads
+                               if now - t < METADATA_WINDOW] + [now] * n
+
+    def metadata_wait(self) -> float:
+        """Seconds until at most one main-side read remains in the window, so the
+        bidder's own read is the 2nd — within Empire's allowance."""
+        now = time.time()
+        recent = sorted(t for t in self.metadata_reads if now - t < METADATA_WINDOW)
+        if len(recent) <= 1:
+            return 0.0
+        return recent[-2] + METADATA_WINDOW - now
 
     async def get_steam(self):
         """Log in this account's Steam once (serialized fleet-wide, pairing-checked),
@@ -160,6 +183,15 @@ class BidderFiller:
             key=rt.snapshot_key, steam_rl=self.steam_rl, label=rt.account_id)
         self._publishers[rt.account_id] = asyncio.ensure_future(pub.run())
 
+        # Let main's recent /metadata/socket reads (census, tip balance checks) age
+        # out of Empire's ~2-per-20s window first, else the bidder's socket auth 429s
+        # and the whole account is blocked for 65s (seen on every tipped start).
+        wait = rt.metadata_wait()
+        if wait > 0:
+            logger.info(f"[fleet] {rt.account_id}: waiting {wait:.0f}s for the "
+                        f"metadata rate window before starting the bidder")
+            await asyncio.sleep(wait)
+
         cfg = dict(self.spawn_cfg)
         cfg.update({
             "empire_key": rt.user["empire"]["api_key"],
@@ -173,6 +205,7 @@ class BidderFiller:
                                  name=f"bidder-{rt.account_id}")
         proc.start()
         self._procs[rt.account_id] = (proc, stop_event)
+        rt.note_metadata(1)   # bidder's socket auth reads it
         logger.info(f"[fleet] bidder spawned for {rt.account_id} (pid {proc.pid})")
 
     async def stop(self, handle) -> None:
@@ -229,8 +262,12 @@ async def _publish_fleet_state(dash, orch, runtimes, filler, watches, steam_rl,
                     "balance": (rt.known_balance / 100
                                 if rt.known_balance is not None else None),
                     "watch": watch})
+            stopping = orch.stop.is_set()
+            phase = ("draining" if stopping else
+                     "filling" if orch.active_account else "idle")
             dash.set_state("fleet", {
                 "updated": now, "active_account": orch.active_account,
+                "phase": phase, "stopping": stopping,
                 "steam_inventory_cooldown_s":
                     steam_rl.inventory_blocked_for() if steam_rl else 0,
                 "accounts": accounts})
@@ -319,7 +356,13 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
     async def tipper(sender, receiver):
         s = runtimes[sender.account_id]
         r = runtimes[receiver.account_id]
-        res = await tip_full_balance(s.empire, r.empire, r.empire_user_id)
+        try:
+            res = await tip_full_balance(s.empire, r.empire, r.empire_user_id)
+        finally:
+            # tip_full_balance reads the sender once and the receiver before and
+            # after (polling) — count the receiver as a burst.
+            s.note_metadata(1)
+            r.note_metadata(2)
         if getattr(res, "ok", False) and not getattr(res, "skipped", False):
             # Dashboard's last-known balances (no extra metadata reads).
             s.known_balance = 0
@@ -328,8 +371,12 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
         return res
 
     async def balance_of(handle):
-        bal = await balance_coincents(runtimes[handle.account_id].empire)
-        runtimes[handle.account_id].known_balance = bal
+        rt = runtimes[handle.account_id]
+        try:
+            bal = await balance_coincents(rt.empire)
+        finally:
+            rt.note_metadata(1)
+        rt.known_balance = bal
         return bal
 
     async def cap_source(handle):

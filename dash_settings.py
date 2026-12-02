@@ -19,6 +19,9 @@ import time
 
 SETTINGS_KEY = "dash:settings"
 TRACK_REQUESTS_KEY = "dash:track_requests"   # set of names the bidder wants priced
+CONTROL_KEY = "dash:control"                 # one pending bot command (stop/restart/quit)
+CONTROL_ACTIONS = ("stop", "restart", "quit")
+RESTART_EXIT_CODE = 3                        # main.py exit code asking run.bat to relaunch
 
 RULE_FIELDS = ("category", "type", "sub_type", "rarity")
 

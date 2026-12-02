@@ -164,6 +164,41 @@ async def test_make_ports_balance_cap_and_watch():
     assert w.active is False and w.left_at >= cold_left_at
 
 
+def test_metadata_wait_allows_one_recent_read():
+    import fleet_run
+    rt = AccountRuntime.__new__(AccountRuntime)
+    now = time.time()
+    rt.metadata_reads = [now]                      # census only
+    assert rt.metadata_wait() == 0.0               # bidder read = 2nd, allowed
+    rt.note_metadata(2)                            # a tip burst on the receiver
+    w = rt.metadata_wait()
+    assert 0 < w <= fleet_run.METADATA_WINDOW
+    rt.metadata_reads = [now - fleet_run.METADATA_WINDOW - 1] * 3
+    assert rt.metadata_wait() == 0.0               # old reads aged out
+
+
+async def test_control_loop_applies_dashboard_commands():
+    import main
+
+    class R:
+        def __init__(self, cmds):
+            self.cmds = list(cmds)
+
+        async def getdel(self, key):
+            return self.cmds.pop(0) if self.cmds else None
+
+    for cmd, stop_set, fq_set, restart in ((b"stop", True, False, False),
+                                           (b"restart", True, True, True),
+                                           (b"quit", True, True, False),
+                                           (b"bogus", False, False, False)):
+        stop, fq, ctl = asyncio.Event(), asyncio.Event(), {"source": None, "restart": False}
+        task = asyncio.ensure_future(main._control_loop(R([cmd]), stop, fq, ctl, interval=0.001))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert (stop.is_set(), fq.is_set(), ctl["restart"]) == (stop_set, fq_set, restart), cmd
+
+
 async def _run():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and asyncio.iscoroutinefunction(v)]

@@ -282,8 +282,11 @@ class Dashboard:
             if bidder:
                 a["balance"] = bidder.get("balance")
             accounts.append(a)
-        return {"updated": fleet.get("updated") or time.time(),
+        # No fallback to "now": a missing/expired fleet state must read as stale
+        # so the page can show "bot nie odpowiada".
+        return {"updated": fleet.get("updated"),
                 "active_account": fleet.get("active_account"),
+                "phase": fleet.get("phase"), "stopping": fleet.get("stopping", False),
                 "steam_inventory_cooldown_s": fleet.get("steam_inventory_cooldown_s", 0),
                 "accounts": accounts}
 
@@ -531,6 +534,22 @@ def make_app(dash: Dashboard) -> web.Application:
         return web.json_response(await dash.stats(hours),
                                  dumps=lambda o: json.dumps(o, default=str))
 
+    @routes.post("/api/control")
+    async def post_control(request):
+        _check_write(request)
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="invalid JSON")
+        action = body.get("action") if isinstance(body, dict) else None
+        if action not in dash_settings.CONTROL_ACTIONS:
+            raise web.HTTPBadRequest(
+                text=f"action must be one of {', '.join(dash_settings.CONTROL_ACTIONS)}")
+        # Picked up by main.py's control loop within ~2s; expires if the bot is down.
+        await dash.redis.set(dash_settings.CONTROL_KEY, action, ex=60)
+        log.warning(f"bot control requested: {action}")
+        return web.json_response({"ok": True, "action": action})
+
     @routes.get("/api/items")
     async def get_items(request):
         return web.json_response(await dash.items_payload())
@@ -598,6 +617,9 @@ def make_app(dash: Dashboard) -> web.Application:
 
 
 def main() -> None:
+    # Own log file: the bot's main process already writes steam_trading_<date>.log
+    # and FileHandler is not multi-process safe.
+    _logger.set_logfile_suffix_safe("dashboard")
     dash = Dashboard(load_config())
     print(f"Dashboard: http://{HOST}:{PORT}")
     web.run_app(make_app(dash), host=HOST, port=PORT, print=None)

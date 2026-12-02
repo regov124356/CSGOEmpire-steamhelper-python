@@ -50,9 +50,26 @@ REM     from .env (loaded via load_dotenv in main.py).
 set "DB_HOST=localhost"
 set "REDIS_HOST=localhost"
 
+REM --- Dashboard (http://127.0.0.1:8080) in its own window, unless already up ---
+netstat -ano | findstr /r /c:":8080 .*LISTENING" >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] Starting dashboard: http://127.0.0.1:8080
+    start "SteamTrading dashboard" /min "%PY%" dashboard.py
+) else (
+    echo [INFO] Dashboard already running on :8080
+)
+
 echo [INFO] Launching app natively (TradeBot + isolated bidder)...
 echo.
+:run
 "%PY%" main.py
+REM Exit code 3 = "Restart" pressed on the dashboard -> relaunch.
+if "%errorlevel%"=="3" (
+    echo.
+    echo [INFO] Restart requested from the dashboard - relaunching in 3s...
+    timeout /t 3 /nobreak >nul
+    goto run
+)
 
 echo.
 echo [INFO] App exited. (postgres + redis containers keep running)

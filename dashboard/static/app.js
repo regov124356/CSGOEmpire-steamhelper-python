@@ -21,6 +21,10 @@
   const PURCHASES_DOM_CAP = 300;
   const IMG_BASE = 'https://community.akamai.steamstatic.com/economy/image/';
   const IMG_SUFFIX = '/128fx96f';
+  const FLEET_STALE_S = 30;          // fleet snapshot older than this => bot not responding
+  const PHASES = {
+    filling: ['kupuje', 'ok'], draining: ['drenaż', 'warn'], idle: ['bezczynny', 'muted'], restarting: ['restart…', 'info'],
+  };
   const TABS = ['overview', 'feed', 'trades', 'items', 'purchases', 'stats'];
 
   const DECISIONS = ['bid', 'outbid', 'skip', 'fail', 'won', 'info'];
@@ -723,7 +727,41 @@
   }
   function tradeDeadline(t) { return t.dispute_window_at ?? t.expires_at ?? Infinity; }
 
+  function fleetStale() {
+    const f = state.fleet;
+    const upd = f ? toEpoch(f.updated) : 0;
+    return !!f && (!upd || nowS() - upd > FLEET_STALE_S);
+  }
+
+  /** Bot phase pill; also called every tick so a stale fleet shows up without new messages. */
+  function renderPhase() {
+    const el = $('tb-phase');
+    const f = state.fleet;
+    if (!f) { el.classList.add('hidden'); return; }
+    let text, kind, title;
+    if (fleetStale()) {
+      const upd = toEpoch(f.updated);
+      text = 'bot nie odpowiada'; kind = 'danger';
+      title = upd ? `ostatni stan floty: ${fmtDateTime(upd)} (${fmtRel(nowS() - upd)})` : 'brak znacznika czasu stanu floty';
+    } else if (f.phase && PHASES[f.phase]) {
+      [text, kind] = PHASES[f.phase];
+      title = 'faza: ' + f.phase;
+    } else if (f.phase) {
+      text = String(f.phase); kind = 'muted'; title = 'faza: ' + f.phase;
+    } else if (f.stopping) {
+      text = ''; kind = 'warn';
+    } else { el.classList.add('hidden'); return; }
+    if (f.stopping && !fleetStale()) {
+      text = (text ? text + ' · ' : '') + 'zatrzymywanie';
+      title = (title ? title + '\n' : '') + 'bot zatrzymuje się (stop) – po rozliczeniu transakcji zakończy działanie';
+    }
+    el.className = 'pill pill-' + kind;
+    el.textContent = text;
+    el.title = title || '';
+  }
+
   function renderTopbar() {
+    renderPhase();
     const f = state.fleet;
     $('tb-active').textContent = (f && f.active_account) || '—';
     const cd = $('tb-cooldown');
@@ -1670,6 +1708,74 @@
   }
 
   // ===========================================================================
+  // Bot control (POST /api/control)
+  // ===========================================================================
+  const CONTROL_ACTIONS = {
+    stop: {
+      label: 'Zatrzymaj (bezpiecznie)',
+      confirm: 'ZATRZYMAĆ BOTA (bezpiecznie)?\n\n' +
+        '• Bot przestaje kupować (bidy i kup-teraz).\n' +
+        '• Nadal akceptuje / zgłasza spory otwartych transakcji, aż wszystkie zostaną rozliczone – potem kończy działanie.\n\n' +
+        'Uwaga: stare transakcje w sporze mogą trzymać bota w tym stanie długo. Aby wyjść od razu, użyj „Zakończ teraz”.',
+    },
+    restart: {
+      label: 'Restart',
+      confirm: 'ZRESTARTOWAĆ BOTA?\n\n' +
+        '• Bidder zostaje zatrzymany, a proces bota uruchomiony ponownie.\n' +
+        '• Przerwa ok. 30–60 s – w tym czasie panel pokaże „bot nie odpowiada”.\n' +
+        '• Otwarte transakcje zostaną ponownie podjęte po restarcie.',
+    },
+    quit: {
+      label: 'Zakończ teraz',
+      confirm: '⚠ ZAKOŃCZYĆ BOTA NATYCHMIAST?\n\n' +
+        '• Proces kończy się od razu, BEZ rozliczania otwartych transakcji.\n' +
+        '• Otwarte transakcje (wysłane oferty, okna sporu) NIE są pilnowane, dopóki bot nie zostanie ponownie uruchomiony – możesz stracić przedmioty lub monety.\n\n' +
+        'Na pewno zakończyć teraz?',
+    },
+  };
+
+  let toastTimer = null;
+  function toast(text, kind) {
+    const el = $('toast');
+    el.className = 'toast ' + (kind || '');
+    el.textContent = text;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), kind === 'err' ? 10000 : 5000);
+  }
+
+  function openBotMenu(open) {
+    $('bot-dd').classList.toggle('hidden', !open);
+    $('bot-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  async function botControl(action, btn) {
+    const a = CONTROL_ACTIONS[action];
+    if (!a) return;
+    openBotMenu(false);
+    if (!window.confirm(a.confirm)) return;
+    const buttons = $('bot-dd').querySelectorAll('button');
+    buttons.forEach((b) => { b.disabled = true; });
+    try {
+      const res = await api.post('/api/control', { action });
+      if (res && res.ok === false) throw new Error(res.error || JSON.stringify(res));
+      toast(`✓ Wysłano polecenie: ${a.label}`, 'ok');
+    } catch (e) {
+      toast(`Błąd polecenia „${a.label}”: ${e.message}`, 'err');
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  function setupBotMenu() {
+    $('bot-btn').addEventListener('click', (e) => { e.stopPropagation(); openBotMenu($('bot-dd').classList.contains('hidden')); });
+    for (const b of $('bot-dd').querySelectorAll('button[data-action]')) {
+      b.addEventListener('click', (e) => { e.stopPropagation(); botControl(b.dataset.action, b); });
+    }
+    document.addEventListener('click', (e) => { if (!e.target.closest('#bot-menu')) openBotMenu(false); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') openBotMenu(false); });
+  }
+
+  // ===========================================================================
   // Tabs & render loop
   // ===========================================================================
   function switchTab(tab) {
@@ -1728,6 +1834,7 @@
     }
     const cd = $('tb-cooldown');
     if (cd.dataset.until && +cd.dataset.until < now) cd.classList.add('hidden');
+    renderPhase();
     if (state.tab === 'feed') renderReasonCounters();
     if (state.wsStatus === 'closed') renderWsStatus();
     if (++tickN % 3 === 0) { refreshDatalists(); refreshPatternCounts(); }
@@ -1852,9 +1959,10 @@
     }
     const priceOf = (n) => { const it = items.find((i) => i.market_hash_name === n); return it ? it.price_empire : null; };
 
+    let phase = 'filling', stopping = false, halted = false;
     function fleet() {
       return {
-        updated: nowS(), active_account: 'main', steam_inventory_cooldown_s: Math.max(0, 95 - (nowS() - t0)),
+        updated: nowS(), phase, stopping, active_account: 'main', steam_inventory_cooldown_s: Math.max(0, 95 - (nowS() - t0)),
         accounts: ACCS.map((id, i) => ({
           id, active: i === 0, bidder_alive: i === 0 ? true : i === 1 ? false : null,
           balance: i === 2 ? null : +rnd(100, 12500).toFixed(2),
@@ -1994,7 +2102,7 @@
       for (let i = 0; i < 60; i++) { const e = makeEvent(); e.ts -= (60 - i) * 8; backlog.push(e); }
       handleMessage({ type: 'feed', data: backlog });
       setInterval(() => handleMessage({ type: 'feed', data: makeEvent() }), 900);
-      setInterval(() => handleMessage({ type: 'fleet', data: fleet() }), 5000);
+      setInterval(() => { if (!halted) handleMessage({ type: 'fleet', data: fleet() }); }, 5000);
       setInterval(() => handleMessage({ type: 'my_auctions', data: myAuctions() }), 15000);
       setInterval(() => handleMessage({ type: 'items', data: itemsPayload() }), 30000);
     }
@@ -2016,6 +2124,18 @@
           Object.assign(settings, body);
           setTimeout(() => handleMessage({ type: 'settings', data: clone(settings) }), 50);
           return delay(settings);
+        }
+        if (path === '/api/control') {
+          const act = body && body.action;
+          if (!['stop', 'restart', 'quit'].includes(act)) return fail('HTTP 400: bad action (mock)');
+          if (act === 'stop') { stopping = true; phase = 'draining'; handleMessage({ type: 'fleet', data: fleet() }); }
+          if (act === 'quit') halted = true;
+          if (act === 'restart') {
+            phase = 'restarting'; handleMessage({ type: 'fleet', data: fleet() });
+            halted = true;
+            setTimeout(() => { halted = false; phase = 'filling'; stopping = false; handleMessage({ type: 'fleet', data: fleet() }); }, 45000);
+          }
+          return delay({ ok: true, action: act });
         }
         if (path === '/api/items') {
           for (const n of body.add || []) {
@@ -2043,6 +2163,7 @@
     setupItems();
     setupDrawer();
     setupStats();
+    setupBotMenu();
     buildSettingsForm();
     setFeedView(store('dash.feedView') || 'cards');
     const hashTab = location.hash.replace('#', '');

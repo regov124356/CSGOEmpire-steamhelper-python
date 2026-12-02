@@ -8,6 +8,8 @@ from contextlib import AsyncExitStack
 
 from dotenv import load_dotenv
 
+from dash_settings import CONTROL_ACTIONS, CONTROL_KEY, RESTART_EXIT_CODE
+
 # Load .env for native (non-docker) runs. override=False so real env vars set by
 # docker compose (DB_HOST=postgres etc.) always win inside a container.
 load_dotenv(override=False)
@@ -117,8 +119,9 @@ async def run_all():
         stop = asyncio.Event()
         force_quit = asyncio.Event()
         do_shutdown = False
+        restart = False
         try:
-            do_shutdown = await _run_fleet_supervised(
+            do_shutdown, restart = await _run_fleet_supervised(
                 data, db=db, telegram=telegram, divider=divider, steam_rl=steam_rl,
                 dash=dash,
                 limiter_redis=limiter_redis, redis_host=redis_host, redis_port=redis_port,
@@ -139,6 +142,7 @@ async def run_all():
     # After everything is cleaned up, power off if that was chosen post-Ctrl+C.
     if do_shutdown:
         await _shutdown_windows()
+    return RESTART_EXIT_CODE if restart else 0
 
 
 async def _run_fleet_supervised(data, *, db, telegram, divider, steam_rl, limiter_redis,
@@ -167,20 +171,29 @@ async def _run_fleet_supervised(data, *, db, telegram, divider, steam_rl, limite
         bidder_fallback_max=BIDDER_FALLBACK_MAX, stop=stop, force_quit=force_quit,
         dash=dash))
     stop_wait = asyncio.ensure_future(stop.wait())
+    control = {"source": None, "restart": False}
+    control_task = asyncio.ensure_future(
+        _control_loop(limiter_redis, stop, force_quit, control))
     do_shutdown = False
     try:
         await asyncio.wait([fleet_task, stop_wait], return_when=asyncio.FIRST_COMPLETED)
         if not fleet_task.done():
-            # First Ctrl+C: fills halt and the fleet drains inside run_fleet. Ask about a
-            # post-drain shutdown concurrently; a second Ctrl+C sets force_quit -> run_fleet
-            # abandons the drain and returns.
-            logger.info("[shutdown] Ctrl+C — halting fills, draining the fleet "
-                        "(Ctrl+C again to quit now)")
-            ask_task = asyncio.ensure_future(_ask_shutdown_after_drain())
-            await fleet_task
-            do_shutdown = ask_task.result() if ask_task.done() else False
-            ask_task.cancel()
+            if control["source"] == "dashboard":
+                # Stop/restart/quit from the dashboard: no console prompt.
+                await fleet_task
+            else:
+                # First Ctrl+C: fills halt and the fleet drains inside run_fleet. Ask
+                # about a post-drain shutdown concurrently; a second Ctrl+C sets
+                # force_quit -> run_fleet abandons the drain and returns.
+                logger.info("[shutdown] Ctrl+C — halting fills, draining the fleet "
+                            "(Ctrl+C again to quit now)")
+                ask_task = asyncio.ensure_future(_ask_shutdown_after_drain())
+                await fleet_task
+                do_shutdown = ask_task.result() if ask_task.done() else False
+                ask_task.cancel()
     finally:
+        control_task.cancel()
+        await asyncio.gather(control_task, return_exceptions=True)
         signal.signal(signal.SIGINT, prev_int)
         if prev_break is not None:
             signal.signal(signal.SIGBREAK, prev_break)
@@ -193,7 +206,38 @@ async def _run_fleet_supervised(data, *, db, telegram, divider, steam_rl, limite
             if exc is not None:
                 logger.error(f"[shutdown] fleet run ended with error: {exc!r}")
         await asyncio.gather(stop_wait, return_exceptions=True)
-    return do_shutdown
+    return do_shutdown, control["restart"]
+
+
+async def _control_loop(redis, stop: asyncio.Event, force_quit: asyncio.Event,
+                        control: dict, interval: float = 2.0) -> None:
+    """Apply bot commands queued by the dashboard (Redis ``dash:control``):
+      stop    -> like the first Ctrl+C: halt fills, keep draining open trades
+      quit    -> like a second Ctrl+C: stop bidders and exit now
+      restart -> stop bidders, exit with RESTART_EXIT_CODE (run.bat relaunches;
+                 the new census picks up any open trades)
+    Each command is consumed once (GETDEL). Redis errors are ignored."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            raw = await redis.getdel(CONTROL_KEY)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+        if not raw:
+            continue
+        action = raw.decode() if isinstance(raw, bytes) else str(raw)
+        if action not in CONTROL_ACTIONS:
+            logger.warning(f"[control] ignoring unknown command {action!r}")
+            continue
+        logger.warning(f"[control] dashboard command: {action}")
+        control["source"] = "dashboard"
+        if action == "restart":
+            control["restart"] = True
+        stop.set()
+        if action in ("quit", "restart"):
+            force_quit.set()
 
 
 async def _shutdown_windows() -> None:
@@ -231,5 +275,6 @@ async def _ask_shutdown_after_drain() -> bool:
 
 
 if __name__ == "__main__":
+    import sys
     multiprocessing.freeze_support()
-    asyncio.run(run_all())
+    sys.exit(asyncio.run(run_all()) or 0)

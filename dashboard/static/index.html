@@ -24,8 +24,17 @@
     </nav>
     <div class="tb-right">
       <span class="tb-acc"><span class="muted small">Aktywne konto</span> <strong id="tb-active">—</strong></span>
+      <span id="tb-phase" class="pill hidden"></span>
       <span id="tb-cooldown" class="pill pill-warn hidden"></span>
       <button id="tb-pause" type="button" class="pause-btn" title="Szybka pauza / wznowienie licytowania">…</button>
+      <div class="dropdown" id="bot-menu">
+        <button id="bot-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Sterowanie procesem bota">Bot ▾</button>
+        <div id="bot-dd" class="dd-menu hidden" role="menu">
+          <button type="button" role="menuitem" data-action="stop"><b>Zatrzymaj (bezpiecznie)</b><span>przestań kupować, rozlicz otwarte transakcje, potem wyjdź</span></button>
+          <button type="button" role="menuitem" data-action="restart"><b>Restart</b><span>restart procesu bota (przerwa ok. 30–60 s)</span></button>
+          <button type="button" role="menuitem" data-action="quit" class="danger"><b>Zakończ teraz</b><span>natychmiastowe wyjście, bez rozliczania transakcji</span></button>
+        </div>
+      </div>
       <button id="tb-gear" type="button" class="icon-btn" title="Ustawienia" aria-label="Ustawienia">⚙</button>
     </div>
   </header>
@@ -222,6 +231,8 @@
       <button id="settings-save" type="button" class="primary">Zapisz</button>
     </div>
   </aside>
+
+  <div id="toast" class="toast hidden" role="status"></div>
 
   <datalist id="dl-untracked"></datalist>
   <datalist id="dl-names"></datalist>
