@@ -20,6 +20,7 @@ import asyncio
 import re
 import time
 from typing import Optional
+from urllib.parse import quote
 
 import aiohttp
 from csfloat_api.csfloat_client import Client
@@ -184,3 +185,116 @@ class CSFloatClient(Client):
             return await resp.json()
         except Exception:
             return await resp.text()
+
+    # ------------------------------------------------------------------ #
+    # endpoints the csfloat_api library does not expose
+    # ------------------------------------------------------------------ #
+    async def get_my_inventory(self) -> list[dict]:
+        """Our Steam inventory as CSFloat sees it (raw list, one dict per asset).
+
+        Containers carry a free `reference.buy_order` = the current top buy order
+        and its depth, so the common case needs no extra request. The response has
+        NO listing state -- items already listed must be subtracted via the stall.
+
+        Cheapest quota on the API: 120 requests per ~23h window, so this is the one
+        call worth caching if a caller polls.
+        """
+        return await self._request("GET", "/me/inventory") or []
+
+    async def get_stall_raw(self, user_id, limit: int = 50) -> list[dict]:
+        """Active listings for a user as raw dicts.
+
+        The library's get_stall wraps the response in a Stall model that is not
+        iterable; callers here need the plain rows to read item.asset_id.
+        """
+        response = await self._request("GET", f"/users/{user_id}/stall?limit={limit}")
+        if isinstance(response, dict):
+            response = response.get("data", [])
+        return response or []
+
+    async def get_active_trades(self, states: str = "queued,pending",
+                                limit: int = 5000) -> list[dict]:
+        """Sales that still owe the buyer an item.
+
+        'queued'  = sold, we have not accepted yet
+        'pending' = accepted, the Steam offer is due (steam_offer.deadline_at)
+        'verified'= done, the item has left
+
+        The server-side state filter matters: paging the unfiltered feed and
+        dropping 'verified' would miss an old pending trade once it falls past the
+        first page -- and that is exactly an item we must not re-list.
+        """
+        response = await self._request("GET", f"/me/trades?state={states}&limit={limit}")
+        if isinstance(response, dict):
+            return response.get("trades") or response.get("data") or []
+        return response or []
+
+    async def get_seller_history(self, states: str = "failed,cancelled,verified",
+                                 limit: int = 30, page: int = 0) -> list[dict]:
+        """Finished sales. Called mainly as a reconcile nudge: reading the trade
+        lists appears to be what makes CSFloat notice a Steam offer we sent
+        ourselves (the web app polls exactly these two endpoints)."""
+        response = await self._request(
+            "GET", f"/me/trades?role=seller&state={states}&limit={limit}&page={page}")
+        if isinstance(response, dict):
+            return response.get("trades") or response.get("data") or []
+        return response or []
+
+    async def get_committed_assets(self) -> set[str]:
+        """Asset ids already sold but not yet delivered.
+
+        A filled listing leaves the stall immediately, yet the item stays in
+        /me/inventory until the Steam trade completes -- so neither source alone
+        tells us the asset is spoken for, and a second run would list it again.
+        """
+        return {str(asset) for asset in
+                (((t.get("contract") or {}).get("item") or {}).get("asset_id")
+                 for t in await self.get_active_trades())
+                if asset}
+
+    async def accept_trades(self, trade_ids: list[str]) -> list[dict]:
+        """Accept sold trades, moving them 'queued' -> 'pending'.
+
+        Not the library's accept_sale: that one builds the path without a leading
+        slash ('trades/bulk/accept'), so it requests /api/v1trades/bulk/accept.
+
+        Accepting starts a clock -- the response carries steam_offer.deadline_at,
+        about two hours out -- so only accept what can actually be delivered in
+        that window; a missed deadline counts as a failed trade.
+        """
+        response = await self._request("POST", "/trades/bulk/accept",
+                                       json_data={"trade_ids": trade_ids})
+        if isinstance(response, dict):
+            return response.get("data") or []
+        return response or []
+
+    async def get_trade(self, trade_id: str) -> Optional[dict]:
+        """One trade, for polling its state after accepting."""
+        return await self._request("GET", f"/trades/{trade_id}")
+
+    async def get_similar_orders(self, market_hash_name: str, limit: int = 10) -> list[dict]:
+        """Live buy-order book for a name, as [{"price": cents, "qty": n}, ...]
+        descending by price.
+
+        Distinct from the library's get_buy_orders, which is keyed on a listing id
+        and lives in the /listings/{id}/buy-orders bucket (20/min, also used by
+        PriceService). This endpoint has its own 200/h bucket, so it never competes
+        with the price loop.
+        """
+        response = await self._request(
+            "POST", f"/buy-orders/similar-orders?limit={limit}",
+            json_data={"market_hash_name": market_hash_name, "hybrid_properties": {}})
+        return (response or {}).get("data", [])
+
+    async def get_lowest_listings(self, market_hash_name: str, limit: int = 5) -> list[dict]:
+        """The cheapest buy-now listings for a name, ascending by price."""
+        name = quote(market_hash_name, safe="")
+        response = await self._request(
+            "GET", f"/listings?limit={limit}&sort_by=lowest_price&type=buy_now"
+                   f"&market_hash_name={name}")
+        if isinstance(response, dict):
+            for key in ("listings", "data", "results"):
+                if isinstance(response.get(key), list):
+                    return response[key]
+            return []
+        return response or []

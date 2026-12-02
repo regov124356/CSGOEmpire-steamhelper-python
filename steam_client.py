@@ -121,6 +121,102 @@ class SteamClient(SteampyClient):
 
         return _with_session
 
+    def send_trade_offer(self, asset_ids, trade_offer_url: str,
+                         message: str = "", contexts=CS2_INVENTORY_CONTEXTS) -> dict:
+        """Send the items in `asset_ids` to the buyer's trade URL.
+
+        Needed because nothing on CSFloat's side composes the delivery offer:
+        measured 2026-07-31, neither /trades/bulk/accept nor GET /trades/{id}
+        produced one over 7 minutes with the browser closed. Their extension does
+        it, so a headless flow has to build the offer itself.
+
+        CS2 splits an inventory across contexts 2 and 16 and only the owner knows
+        which holds a given asset, so each context is tried in turn; Steam simply
+        rejects the offer when the item is not in the one we asked for. steampy
+        mobile-confirms the offer itself on success.
+        """
+        from steampy.models import Asset, GameOptions
+
+        errors = []
+        for context in contexts:
+            game = GameOptions("730", str(context))
+            items = [Asset(str(a), game) for a in asset_ids]
+            response = self.make_offer_with_url(items, [], trade_offer_url, message)
+            if response.get("tradeofferid"):
+                logger.info(f"[steam] oferta {response['tradeofferid']} wysłana "
+                            f"(kontekst {context})")
+                return response
+            errors.append(f"ctx {context}: {response.get('strError') or response}")
+        raise RuntimeError("nie udało się złożyć oferty — " + "; ".join(errors))
+
+    def pending_confirmation_count(self) -> int:
+        """How many mobile confirmations are actually waiting.
+
+        Cheap pre-check: an offer sent via make_offer_with_url is usually
+        confirmed on the spot, yet CSFloat can keep reporting Steam state 9
+        (CreatedNeedsConfirmation) for minutes afterwards. Without this, that
+        stale state sends us confirming things that are already done, and steampy
+        answers with a bare ConfirmationExpected that reads like a real failure.
+        """
+        from steampy.confirmation import ConfirmationExecutor
+
+        # steampy already parsed the guard (file path OR json string) at login.
+        guard = self.steam_guard
+        executor = ConfirmationExecutor(guard["identity_secret"], guard["steamid"],
+                                        self._session)
+        try:
+            return len(executor._get_confirmations())
+        except Exception:
+            # Non-200 from the confirmations page: unknown, not "none".
+            return -1
+
+    # Outgoing offers that still hold our items: Active (2), needs our mobile
+    # confirmation (9), in escrow (11). Anything here must not be sent again.
+    _OUTGOING_LIVE_STATES = frozenset({2, 9, 11})
+
+    def outgoing_offer_assets(self) -> dict[str, tuple[str, int]]:
+        """``{assetid: (tradeofferid, state)}`` for every item already in one of OUR
+        live outgoing offers. The delivery dedup guard: CSFloat only links an offer
+        we compose ~3 min later, and a send whose confirmation step raised still
+        created the offer — without this, a rerun would send the item twice.
+
+        steampy's get_trade_offers keeps only state 2, hiding offers still waiting
+        on confirmation (9), so this reads the raw Web API response. Raises if Steam
+        doesn't answer — the caller must then NOT send (unknown != none)."""
+        params = {"access_token": self._access_token,
+                  "get_sent_offers": 1, "get_received_offers": 0,
+                  "get_descriptions": 0, "language": "english",
+                  # active_only + a cutoff also returns every offer whose state
+                  # changed in the last day, so a fresh state-9 offer is listed
+                  # whether or not Steam counts it as "active"; we filter by
+                  # state ourselves below.
+                  "active_only": 1, "historical_only": 0,
+                  "time_historical_cutoff": int(time.time()) - 86400}
+        response = self._try_to_get_trade_offers(params, 3)
+        if response is None or "response" not in response:
+            raise RuntimeError("cannot read outgoing trade offers from Steam")
+        out: dict[str, tuple[str, int]] = {}
+        for offer in response["response"].get("trade_offers_sent", []):
+            state = offer.get("trade_offer_state")
+            if state not in self._OUTGOING_LIVE_STATES:
+                continue
+            for item in offer.get("items_to_give") or []:
+                out[str(item.get("assetid"))] = (str(offer.get("tradeofferid")), state)
+        return out
+
+    def confirm_trade_offer(self, trade_offer_id: str) -> dict:
+        """Mobile-confirm an OUTGOING offer that is waiting on us.
+
+        CSFloat composes the delivery offer from our account after a sale is
+        accepted; it lands in Steam state 9 (CreatedNeedsConfirmation) and ships
+        only once confirmed with the identity_secret.
+
+        Public on purpose: steampy's _confirm_transaction is private, so
+        __getattribute__ would not run the token-freshness hook for it, and a
+        stale session is exactly how a confirmation silently fails.
+        """
+        return self._confirm_transaction(trade_offer_id)
+
     def get_access_token(self) -> str:
         """Fresh Steam access token (used by TradeBot to feed CSGOEmpire).
         The token is kept live by __getattribute__'s _ensure_session hook."""
