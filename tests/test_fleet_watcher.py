@@ -126,6 +126,23 @@ async def test_fleet_readd_while_live_is_ignored():
     await fw.stop()
 
 
+async def test_wake_cuts_cold_sleep_short():
+    # A tail ticks while cold (30-min sleep), then becomes the active bidder: wake()
+    # must make it tick again right away instead of after the cold interval.
+    w, _ = _watch([[{"status": 11}], [{"status": 11}], [{"status": 11}]])
+    w.left_at = time.time() - HOT_DURATION - 1          # cold
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(w.run(stop))
+    await asyncio.sleep(0.02)
+    assert w.bot.check_calls == 1                       # first tick, now sleeping 30 min
+    w.active = True
+    w.wake()
+    await asyncio.sleep(0.02)
+    assert w.bot.check_calls == 2                       # ticked again immediately
+    stop.set()
+    await asyncio.wait_for(task, timeout=1)
+
+
 class FakeSteamClient:
     def __init__(self, steam_id):
         self._id = steam_id

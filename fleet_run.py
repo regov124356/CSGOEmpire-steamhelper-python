@@ -312,6 +312,7 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
         w = watches.get(handle.account_id)
         if w is not None and not w.active:
             w.active = True
+            w.wake()      # apply the hot cadence now, not after its current cold sleep
             logger.info(f"[fleet] {handle.account_id} watch active — hot while filling")
 
     def deactivate_watch(handle):

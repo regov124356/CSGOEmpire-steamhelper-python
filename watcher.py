@@ -122,6 +122,29 @@ class AccountWatch:
         self.outstanding: int | None = None
         self._nearest = None
         self.done = False
+        # Set by wake(): cuts the current sleep short so a cadence change (e.g. the
+        # account just became the active bidder) applies NOW, not after a cold sleep.
+        self._wake = asyncio.Event()
+
+    def wake(self) -> None:
+        """Interrupt the current sleep and tick right away. Call after changing
+        ``active``: without it a watch that last ticked while cold keeps sleeping up
+        to COLD_INTERVAL (30 min) even though it is now pinned hot — long enough for a
+        freshly SENT offer to run into its dispute window (seen live 2026-12-02)."""
+        self._wake.set()
+
+    async def _sleep(self, stop: asyncio.Event, timeout: float) -> None:
+        """Sleep up to ``timeout``, returning early on stop or wake()."""
+        waiters = [asyncio.ensure_future(stop.wait()),
+                   asyncio.ensure_future(self._wake.wait())]
+        try:
+            await asyncio.wait(waiters, timeout=timeout,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waiters:
+                w.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        self._wake.clear()
 
     async def tick(self) -> None:
         withdrawals = await self.bot._fetch_withdrawals()
@@ -146,10 +169,7 @@ class AccountWatch:
                 logger.exception(f"[watch:{self.account_id}] tick failed: {e}")
             if self.done:
                 break
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=self.next_delay())
-            except asyncio.TimeoutError:
-                pass
+            await self._sleep(stop, self.next_delay())
         logger.info(f"[watch:{self.account_id}] stopped "
                     f"(outstanding={self.outstanding}, done={self.done})")
 
