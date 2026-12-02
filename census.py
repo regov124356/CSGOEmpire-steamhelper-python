@@ -17,7 +17,9 @@ from config_loader import load_config
 from csgoempire_client import CSGOEmpireClient
 from inventory_cap import IN_FLIGHT_WITHDRAWAL_STATUSES
 from logger import logger
-from steam_client import SteamClient
+from steam_client import (CS2_INVENTORY_CONTEXTS, SteamClient,
+                          SteamInventoryRateLimited)
+from steam_ratelimit import STEAM_LOGIN_SETTLE, STEAM_PRIO_INVENTORY, STEAM_PRIO_LOGIN
 
 DEFAULT_CAP = 950
 # Not-yet-terminal withdrawals the fleet watcher must keep tracking (in-flight, which
@@ -68,32 +70,78 @@ def sort_census(results: list) -> list:
 # ------------------------------------------------------------------ #
 # live census
 # ------------------------------------------------------------------ #
+def _default_steam_factory(user: dict) -> SteamClient:
+    s = user["steam"]
+    return SteamClient(api_key=s["api_key"], username=s["username"],
+                       password=s["password"], steam_guard=s.get("steam_guard_path"))
+
+
+async def _login(user: dict, steam_rl, factory):
+    """Log in off the event loop. With a guardrail: under the fleet-wide login mutex,
+    at login priority, then settle before releasing it — the same discipline as
+    fleet_run, so census logins can't collide (steampy KeyError 'refresh_token')."""
+    if steam_rl is None:
+        return await asyncio.to_thread(factory, user)
+    async with steam_rl.login_lock:
+        await steam_rl.acquire(STEAM_PRIO_LOGIN)
+        try:
+            return await asyncio.to_thread(factory, user)
+        finally:
+            await asyncio.sleep(STEAM_LOGIN_SETTLE)
+
+
+async def _count_inventory(steam, steam_rl) -> int:
+    """Steam inventory count through the IP guardrail: one slot per HTTP request,
+    honouring (and on a 429 starting) the IP-wide inventory cool-down."""
+    if steam_rl is None:
+        return await asyncio.to_thread(steam.count_cs2_items)
+    wait = steam_rl.inventory_blocked_for()
+    if wait > 0:
+        raise SteamInventoryRateLimited(
+            f"inventory cool-down after Steam 429, {wait / 60:.0f} min left")
+    try:
+        total = await steam_rl.guard(STEAM_PRIO_INVENTORY, steam.count_cs2_items,
+                                     _slots=len(CS2_INVENTORY_CONTEXTS))
+    except SteamInventoryRateLimited:
+        steam_rl.note_inventory_429()
+        raise
+    steam_rl.note_inventory_ok()
+    return total
+
+
 async def census_account(user: dict, *, cap: int = DEFAULT_CAP, redis=None,
-                         empire=None) -> AccountCensus:
+                         empire=None, steam_rl=None,
+                         steam_factory=None) -> AccountCensus:
     """Census one account. If ``empire`` is given, use that persistent client (so its
     metadata read shares the SAME per-account rate-limit bucket as the run's later
     tip/balance reads — avoids a startup 429 from census + runtime double-reading the
-    tightly-limited /metadata/socket). Otherwise open an ephemeral client (standalone)."""
+    tightly-limited /metadata/socket). Otherwise open an ephemeral client (standalone).
+    ``steam_rl`` gates the Steam login + inventory read on the shared IP.
+
+    Never raises for one account's problem: a failed census (including SteamClient's
+    sys.exit() on bad credentials) marks just this account not-ok, so one broken
+    account can't take the whole fleet down at startup."""
     acct = account_id(user)
+    factory = steam_factory or _default_steam_factory
     try:
-        steam = SteamClient(api_key=user["steam"]["api_key"],
-                            username=user["steam"]["username"],
-                            password=user["steam"]["password"],
-                            steam_guard=user["steam"].get("steam_guard_path"))
-        steam_login_id = steam.get_steam_id()
+        steam = await _login(user, steam_rl, factory)
+        steam_login_id = await asyncio.to_thread(steam.get_steam_id)
 
         if empire is not None:
-            return await _census_with_client(user, acct, steam, steam_login_id, empire, cap)
+            return await _census_with_client(user, acct, steam, steam_login_id, empire,
+                                             cap, steam_rl)
         async with CSGOEmpireClient(user["empire"]["api_key"], redis=redis,
                                     shared_key=empire_rl_key(acct),
                                     warm_bid_connection=False) as own_empire:
             return await _census_with_client(user, acct, steam, steam_login_id,
-                                             own_empire, cap)
-    except Exception as e:
+                                             own_empire, cap, steam_rl)
+    except (Exception, SystemExit) as e:   # SteamClient sys.exit()s on bad credentials
+        logger.error(f"[census] {acct} failed: {e!r}")
         return AccountCensus(acct, ok=False, error=repr(e))
 
 
-async def _census_with_client(user, acct, steam, steam_login_id, empire, cap) -> AccountCensus:
+async def _census_with_client(user, acct, steam, steam_login_id, empire, cap,
+                              steam_rl=None) -> AccountCensus:
     meta = await empire.get_metadata()
     u = meta["user"]
     empire_user_id = int(u["id"])
@@ -111,7 +159,7 @@ async def _census_with_client(user, acct, steam, steam_login_id, empire, cap) ->
     in_flight = count_statuses(wds, IN_FLIGHT_WITHDRAWAL_STATUSES)
     outstanding = count_statuses(wds, OUTSTANDING_WITHDRAWAL_STATUSES)
 
-    inventory = await asyncio.to_thread(steam.count_cs2_items)
+    inventory = await _count_inventory(steam, steam_rl)
     return AccountCensus(
         acct, ok=True, empire_user_id=empire_user_id, steam_id=empire_steam_id,
         balance=balance, inventory=inventory, in_flight=in_flight,
@@ -119,13 +167,15 @@ async def _census_with_client(user, acct, steam, steam_login_id, empire, cap) ->
         steam=steam)   # reuse this session in the runtime (no second login)
 
 
-async def run_census(users: list, *, cap: int = DEFAULT_CAP, redis=None) -> list:
+async def run_census(users: list, *, cap: int = DEFAULT_CAP, redis=None,
+                     steam_rl=None) -> list:
     """Census every account. Sequential so the per-account Steam logins/inventory reads
     naturally pace under the shared IP (the orchestrator uses the Steam guardrail too).
     Returns the accounts sorted most-free first."""
     results = []
     for user in users:
-        results.append(await census_account(user, cap=cap, redis=redis))
+        results.append(await census_account(user, cap=cap, redis=redis,
+                                            steam_rl=steam_rl))
     return sort_census(results)
 
 
@@ -147,7 +197,8 @@ def _print_table(results: list) -> None:
 async def _main() -> None:
     data = load_config()
     cap = int(data.get("inventory_cap", {}).get("stop", DEFAULT_CAP))
-    results = await run_census(data["users"], cap=cap)
+    from steam_ratelimit import SteamRateLimiter
+    results = await run_census(data["users"], cap=cap, steam_rl=SteamRateLimiter())
     _print_table(results)
 
 

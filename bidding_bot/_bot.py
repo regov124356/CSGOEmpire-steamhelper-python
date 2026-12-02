@@ -68,7 +68,8 @@ class BiddingBot(ConnectionMixin, AuctionsMixin, BiddingMixin, BuyNowMixin):
         # the parent drives shutdown via stop_event; socketio's handler would
         # override that and raise KeyboardInterrupt mid-shutdown, aborting the
         # graceful disconnect and leaking the aiohttp session.
-        self._sio = socketio.AsyncClient(ssl_verify=False, reconnection=False,
+        # ssl_verify on: the socket auth (token + signature) crosses this link.
+        self._sio = socketio.AsyncClient(ssl_verify=True, reconnection=False,
                                          handle_sigint=False)
         self._auctions_lock = asyncio.Lock()
         # Empire processes one trade at a time, so serialise our bids instead of

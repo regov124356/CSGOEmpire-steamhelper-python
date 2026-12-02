@@ -53,7 +53,7 @@ class CSFloatClient(Client):
     # base Client uses __slots__; this subclass gets a __dict__, so the extra
     # instance attributes below are fine.
     def __init__(self, api_key: str, *, max_retries: int = 3, timeout: float = 30.0,
-                 verify_ssl: bool = False):
+                 verify_ssl: bool = True):
         # Deliberately skip super().__init__: base Client (csfloat_api >=1.1.0)
         # eagerly opens a ClientSession + connector in its constructor, which we'd
         # immediately orphan (setting _session = None below) -> "Unclosed client
@@ -64,6 +64,9 @@ class CSFloatClient(Client):
         self._headers = {"Authorization": api_key}
         self.max_retries = max_retries
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        # Verify TLS: the API key (lists items, accepts trades) rides in the
+        # Authorization header, so an unverified link hands it to any MITM.
+        # (The vendored base Client hardcodes ssl=False; our _request overrides it.)
         self._verify_ssl = verify_ssl
         self._session: Optional[aiohttp.ClientSession] = None
         self._buckets: dict[str, _Bucket] = {}

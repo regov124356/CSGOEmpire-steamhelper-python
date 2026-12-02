@@ -46,6 +46,80 @@ def test_sort_most_free_first_failed_last():
     assert [x.account_id for x in out] == ["b", "a", "c"]
 
 
+# --------------------------------------------------------------------------- #
+# census_account: Steam through the guardrail, one bad account never fatal
+# --------------------------------------------------------------------------- #
+import asyncio
+
+from census import census_account
+from steam_client import SteamInventoryRateLimited
+from steam_ratelimit import SteamRateLimiter
+
+
+class _Empire:
+    async def get_metadata(self):
+        return {"user": {"id": 5, "steam_id": "765", "balance": 1000}}
+
+    async def get_active_trades(self):
+        return {"data": {"withdrawals": []}}
+
+
+class _Steam:
+    def __init__(self, inv_exc=None):
+        self.inv_exc = inv_exc
+        self.counts = 0
+
+    def get_steam_id(self):
+        return 765
+
+    def count_cs2_items(self):
+        self.counts += 1
+        if self.inv_exc:
+            raise self.inv_exc
+        return 100
+
+
+USER = {"steam": {"username": "acc"}, "empire": {"api_key": "k"}}
+
+
+def _census(factory, rl=None):
+    import census as c
+    orig = c.STEAM_LOGIN_SETTLE
+    c.STEAM_LOGIN_SETTLE = 0
+    try:
+        return asyncio.run(census_account(USER, empire=_Empire(), steam_rl=rl,
+                                          steam_factory=factory))
+    finally:
+        c.STEAM_LOGIN_SETTLE = orig
+
+
+def test_bad_credentials_sys_exit_marks_account_failed():
+    def factory(user):
+        raise SystemExit()                       # SteamClient on InvalidCredentials
+    res = _census(factory, SteamRateLimiter())
+    assert res.ok is False                       # not a process-wide exit
+
+
+def test_census_ok_through_guardrail():
+    steam = _Steam()
+    res = _census(lambda u: steam, SteamRateLimiter())
+    assert res.ok and res.inventory == 100 and res.free_space == 850
+
+
+def test_inventory_429_starts_cooldown():
+    rl = SteamRateLimiter()
+    res = _census(lambda u: _Steam(SteamInventoryRateLimited("429")), rl)
+    assert res.ok is False and rl.inventory_blocked_for() > 0
+
+
+def test_inventory_cooldown_skips_steam():
+    rl = SteamRateLimiter()
+    rl.note_inventory_429()
+    steam = _Steam()
+    res = _census(lambda u: steam, rl)
+    assert res.ok is False and steam.counts == 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

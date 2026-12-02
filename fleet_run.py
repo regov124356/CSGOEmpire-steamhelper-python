@@ -357,7 +357,7 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
         census: list = []
         for user, empire in user_empires:
             census.append(await census_account(user, cap=cap, redis=limiter_redis,
-                                               empire=empire))
+                                               empire=empire, steam_rl=steam_rl))
         census = sort_census(census)
 
         ok = [c for c in census if c.ok]
