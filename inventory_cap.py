@@ -72,8 +72,22 @@ class InventoryCountPublisher:
         # IP guardrail when configured.
         if self.steam_rl is not None:
             from steam_ratelimit import STEAM_PRIO_INVENTORY
-            steam_total = await self.steam_rl.guard(
-                STEAM_PRIO_INVENTORY, self.steam.count_cs2_items)
+            from steam_client import CS2_INVENTORY_CONTEXTS, SteamInventoryRateLimited
+            wait = self.steam_rl.inventory_blocked_for()
+            if wait > 0:
+                # IP-wide cool-down after a 429 (maybe hit by another account): don't
+                # touch the endpoint. Snapshot goes stale -> bidder fails safe.
+                raise SteamInventoryRateLimited(
+                    f"inventory cool-down after Steam 429, {wait / 60:.0f} min left")
+            try:
+                # One slot per HTTP request (a page per CS2 context), not per call.
+                steam_total = await self.steam_rl.guard(
+                    STEAM_PRIO_INVENTORY, self.steam.count_cs2_items,
+                    _slots=len(CS2_INVENTORY_CONTEXTS))
+            except SteamInventoryRateLimited:
+                self.steam_rl.note_inventory_429()
+                raise
+            self.steam_rl.note_inventory_ok()
         else:
             steam_total = await asyncio.to_thread(self.steam.count_cs2_items)
         trades = await self.empire.get_active_trades()

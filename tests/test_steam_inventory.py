@@ -75,6 +75,17 @@ def test_all_attempts_fail_raises():
     assert raised and sc._session.calls == 4   # exhausted _INV_RETRIES
 
 
+def test_429_raises_at_once_without_retry():
+    from steam_client import SteamInventoryRateLimited
+    sc = _client([Resp(429), GOOD])
+    raised = False
+    try:
+        sc._fetch_inventory_page("u/730/2", 2)
+    except SteamInventoryRateLimited:
+        raised = True
+    assert raised and sc._session.calls == 1   # never re-hit a throttled IP
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

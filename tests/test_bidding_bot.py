@@ -452,6 +452,94 @@ async def test_buynow_sweeper_survives_failing_pass():
 
 
 # --------------------------------------------------------------------------- #
+# outbid coalescing: an outbid during our own chain must still be answered
+# --------------------------------------------------------------------------- #
+def auction_bot(*, gate=None):
+    """BiddingBot wired for _consider_new_item / _consider_auction_update with a
+    scripted _place_bid. ``gate`` (asyncio.Event) holds the FIRST bid in flight."""
+    bot = BiddingBot.__new__(BiddingBot)
+    bot.empire = BidEmpire([])
+    bot.cache = FakeCache((10_000, _utcnow()))
+    bot._balance = 1_000_000
+    bot._meta = {"user": {"id": 1}}
+    bot._my_bids = {}
+    bot._bidding_items = set()
+    bot._missed_updates = {}
+    bot._bg_tasks = set()
+    bot._name_backoff = {}
+    bot._auctions_lock = asyncio.Lock()
+    bot._active_auctions = {}
+    bot.bids = []
+
+    async def place(item_id, value, bid_max):
+        bot.bids.append((item_id, value))
+        if gate is not None and len(bot.bids) == 1:
+            await gate.wait()
+        bot._my_bids[item_id] = value
+        return BidResult.SUCCESS
+    bot._place_bid = place
+
+    async def no_refresh(**kw):
+        return None
+    bot._refresh_active_auctions = no_refresh
+    return bot
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_outbid_during_own_bid_is_replayed():
+    gate = asyncio.Event()
+    bot = auction_bot(gate=gate)
+    first = asyncio.ensure_future(bot._consider_new_item(
+        {"id": 7, "market_name": "AK", "market_value": 1000}))
+    await _settle()                                    # our first bid is in flight
+    bot._active_auctions[7] = "AK"
+    # competitor outbids while our POST is in flight -> coalesced, but kept
+    await bot._consider_auction_update(
+        {"id": 7, "auction_highest_bid": 1100, "auction_highest_bidder": 2})
+    assert len(bot.bids) == 1 and 7 in bot._missed_updates
+    gate.set()
+    await first
+    await _settle()
+    assert len(bot.bids) == 2                          # replayed -> we bid again
+    assert bot.bids[1][1] > 1100 and bot._bidding_items == set()
+
+
+async def test_replayed_stale_update_does_not_rebid():
+    gate = asyncio.Event()
+    bot = auction_bot(gate=gate)
+    bot._active_auctions[7] = "AK"
+    first = asyncio.ensure_future(bot._consider_auction_update(
+        {"id": 7, "auction_highest_bid": 1000, "auction_highest_bidder": 2}))
+    await _settle()
+    # an update at/below what we are bidding arrives meanwhile (stale)
+    await bot._consider_auction_update(
+        {"id": 7, "auction_highest_bid": 1000, "auction_highest_bidder": 2})
+    gate.set()
+    await first
+    await _settle()
+    assert len(bot.bids) == 1                          # stale guard dropped the replay
+
+
+async def test_win_releases_marker_before_slow_refresh():
+    bot = auction_bot()
+    slow = asyncio.Event()
+
+    async def slow_refresh(**kw):
+        await slow.wait()                              # GET stuck behind the limiter
+    bot._refresh_active_auctions = slow_refresh
+    await asyncio.wait_for(bot._consider_new_item(
+        {"id": 9, "market_name": "AK", "market_value": 1000}), timeout=1)
+    assert bot._bidding_items == set()                 # not held during the GET
+    assert bot._active_auctions[9] == "AK"             # remembered for defence
+    slow.set()
+    await _settle()
+
+
+# --------------------------------------------------------------------------- #
 # harness
 # --------------------------------------------------------------------------- #
 async def _run():

@@ -24,6 +24,15 @@ from price_bus import PricePublisher
 from csfloatclient import CSFloatClient, CSFloatError
 
 CSFLOAT_FEE = 0.98  # CSFloat takes a 2% fee
+# Valuation guards (>= $1 items, which value at the listing/buy-order midpoint):
+# never value above the top buy order (the price we can sell at instantly) by more
+# than this factor — a thin market (one $50 listing vs a $10 buy order) or someone
+# buying out the cheap CSFloat listings would otherwise inflate our max bid.
+BO_CAP_FACTOR = 1.10
+# A fresh valuation more than this much above the last stored one is treated as a
+# possible pump: that refresh values at the buy order alone. Drops always apply at
+# once; a genuine rise shows up in the buy order too and passes on later refreshes.
+MAX_PRICE_JUMP = 0.25
 CYCLE_PAUSE = 5     # breather between full round-robin passes
 ERROR_BACKOFF = 60  # longer wait when an entire pass failed (CSFloat down / 403 storm)
 
@@ -45,9 +54,11 @@ class PriceService:
     # ------------------------------------------------------------------ #
     # price computation
     # ------------------------------------------------------------------ #
-    async def check_price(self, market_hash_name: str) -> Optional[tuple[int, int]]:
+    async def check_price(self, market_hash_name: str,
+                          prev_float: Optional[float] = None) -> Optional[tuple[int, int]]:
         """Return (empire_price, float_price) in cents/coincents, or None if the
         item currently has no usable market (no listings or no plain buy orders).
+        ``prev_float`` = last stored valuation (cents), for the jump guard.
 
         Raises CSFloatError on a fetch failure so the caller can keep the old
         price instead of overwriting it.
@@ -72,10 +83,31 @@ class PriceService:
             return None
 
         buy_order_price = unconditional[0].price
-        float_price = math.floor(
-            buy_order_price if listing_price < 100 else (listing_price + buy_order_price) / 2)
+        float_price = math.floor(self.valuation(
+            market_hash_name, listing_price, buy_order_price, prev_float))
         empire_price = math.floor(math.floor(float_price * CSFLOAT_FEE) / self.divider)
         return empire_price, float_price
+
+    @staticmethod
+    def valuation(market_hash_name: str, listing_price: float, buy_order_price: float,
+                  prev_float: Optional[float] = None) -> float:
+        """CSFloat value (cents) we price an item at. Under $1: the top buy order.
+        From $1: the listing/buy-order midpoint, capped at buy order × BO_CAP_FACTOR;
+        and if that is more than MAX_PRICE_JUMP above the last stored valuation, just
+        the buy order for this refresh (possible pump)."""
+        if listing_price < 100:
+            return buy_order_price
+        value = min((listing_price + buy_order_price) / 2,
+                    buy_order_price * BO_CAP_FACTOR)
+        if prev_float and value > prev_float * (1 + MAX_PRICE_JUMP) \
+                and value > buy_order_price:
+            logger.warning(
+                f"[price] {market_hash_name}: {value / 100:.2f}$ is "
+                f"{(value / prev_float - 1) * 100:.0f}% above last "
+                f"{prev_float / 100:.2f}$ — using buy order "
+                f"{buy_order_price / 100:.2f}$ this refresh")
+            return buy_order_price
+        return value
 
     # ------------------------------------------------------------------ #
     # refresh loop
@@ -110,7 +142,15 @@ class PriceService:
         """Refresh one item. Returns False only on a fetch/DB error (a missing
         market is not an error), so the loop can detect a full-pass outage."""
         try:
-            result = await self.check_price(market_hash_name)
+            try:
+                prev_float = await self.db.get_item_price_float(item_id)
+            except Exception as e:
+                # Fail open on the guard only (the BO cap still applies): a DB blip
+                # must not freeze every price.
+                logger.warning(f"[price] previous price read failed for "
+                               f"{market_hash_name}: {e!r} — jump guard skipped")
+                prev_float = None
+            result = await self.check_price(market_hash_name, prev_float)
             if result is None:
                 logger.info(f"No market data for {market_hash_name}; keeping old price.")
                 return True

@@ -22,6 +22,11 @@ MAX_TOKEN_AGE = 12 * 3600
 CS2_INVENTORY_CONTEXTS = (2, 16)
 
 
+class SteamInventoryRateLimited(RuntimeError):
+    """Steam answered the community inventory endpoint with 429: this IP is being
+    throttled (for hours). Never retried in place — callers back off instead."""
+
+
 class SteamClient(SteampyClient):
     """Steam-side operations only: login, trade offers, inventory tokens.
 
@@ -133,7 +138,13 @@ class SteamClient(SteampyClient):
         for attempt in range(1, self._INV_RETRIES + 1):
             try:
                 resp = self._session.get(url, timeout=30)
-                if resp.status_code >= 500 or resp.status_code == 429:
+                if resp.status_code == 429:
+                    # Steam is throttling this IP (the block lasts hours). Retrying
+                    # seconds later only feeds it — stop at once and let the caller
+                    # back off (SteamRateLimiter.note_inventory_429).
+                    raise SteamInventoryRateLimited(
+                        f"steam inventory ctx {ctx}: HTTP 429 (IP throttled)")
+                if resp.status_code >= 500:
                     last = f"HTTP {resp.status_code}"
                 else:
                     resp.raise_for_status()
@@ -144,6 +155,8 @@ class SteamClient(SteampyClient):
                     if data.get("success"):
                         return data
                     last = f"success={data.get('success')!r}"
+            except SteamInventoryRateLimited:
+                raise
             except Exception as e:   # network / decode — retry
                 last = repr(e)
             if attempt < self._INV_RETRIES:

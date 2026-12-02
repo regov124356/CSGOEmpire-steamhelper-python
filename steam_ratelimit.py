@@ -12,8 +12,10 @@ runs the blocking call in a worker thread — keeping call sites a one-liner.
 """
 
 import asyncio
+import time
 
 from csgoempire_client import _RateLimiter
+from logger import logger
 
 # Priorities (lower is served first when the guardrail is saturated).
 STEAM_PRIO_ACCEPT = 0      # money action — accept a trade offer, must never wait
@@ -34,19 +36,50 @@ STEAM_RL_WINDOW = 20.0
 # Steam settles between them (login attempts are also throttled server-side).
 STEAM_LOGIN_SETTLE = 4.0
 
+# After an inventory 429 the IP is throttled for hours. Stop hitting the inventory
+# endpoint (fleet-wide: it is the same IP) for this long, doubling on each repeat 429
+# up to the max; one probe per cool-down tells us when it has lifted.
+INVENTORY_429_BACKOFF_MIN = 15 * 60.0
+INVENTORY_429_BACKOFF_MAX = 2 * 3600.0
+
 
 class SteamRateLimiter:
     def __init__(self, max_requests: int = STEAM_RL_MAX,
-                 window: float = STEAM_RL_WINDOW):
+                 window: float = STEAM_RL_WINDOW, *, clock=time.monotonic):
         self._rl = _RateLimiter(max_requests, window)
         # Fleet-wide mutex: only ONE Steam login runs at a time (see STEAM_LOGIN_SETTLE).
         self.login_lock = asyncio.Lock()
+        self._clock = clock
+        self._inv_blocked_until = 0.0
+        self._inv_backoff = INVENTORY_429_BACKOFF_MIN
 
     async def acquire(self, priority: int = STEAM_PRIO_OFFERS) -> None:
         await self._rl.acquire(priority)
 
-    async def guard(self, priority, fn, *args, **kwargs):
-        """Acquire a Steam slot (priority-ordered) then run the blocking steampy call
-        in a worker thread."""
-        await self._rl.acquire(priority)
+    async def guard(self, priority, fn, *args, _slots: int = 1, **kwargs):
+        """Acquire ``_slots`` Steam slots (priority-ordered) then run the blocking
+        steampy call in a worker thread. Pass ``_slots`` > 1 for a call that makes
+        several HTTP requests (e.g. one inventory page per CS2 context), so the
+        guardrail counts real requests, not calls."""
+        for _ in range(max(1, _slots)):
+            await self._rl.acquire(priority)
         return await asyncio.to_thread(lambda: fn(*args, **kwargs))
+
+    # -- inventory endpoint cool-down (IP-wide) ------------------------------------
+    def inventory_blocked_for(self) -> float:
+        """Seconds left in the inventory cool-down (0 = free to call)."""
+        return max(0.0, self._inv_blocked_until - self._clock())
+
+    def note_inventory_429(self) -> float:
+        """Steam throttled the inventory endpoint: start (or extend) the IP-wide
+        cool-down. Returns its length in seconds."""
+        wait = self._inv_backoff
+        self._inv_blocked_until = self._clock() + wait
+        self._inv_backoff = min(self._inv_backoff * 2, INVENTORY_429_BACKOFF_MAX)
+        logger.error(f"[steam-rl] inventory 429 — IP throttled; no inventory calls "
+                     f"for {wait / 60:.0f} min")
+        return wait
+
+    def note_inventory_ok(self) -> None:
+        """A successful inventory read: reset the cool-down escalation."""
+        self._inv_backoff = INVENTORY_429_BACKOFF_MIN

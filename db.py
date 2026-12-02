@@ -133,6 +133,16 @@ class DB:
         )
         await self._run(query, (_num(price_empire), _num(price_float), id))
 
+    async def get_item_price_float(self, item_id: int) -> float | None:
+        """The last stored CSFloat valuation (cents) for an item, or None if it was
+        never priced. PriceService compares a fresh valuation against it to catch a
+        sudden pumped jump."""
+        row = await self._run("SELECT price_float FROM item_prices WHERE item_id = $1",
+                              (item_id,), fetch="one")
+        if row is None or row[0] is None:
+            return None
+        return float(row[0])
+
     async def add_seller(self, steamid: int, name: str, profile_url: str) -> None:
         # Was the AddSeller proc (insert-if-absent). ON CONFLICT keeps it idempotent.
         query = (

@@ -62,12 +62,24 @@ class AuctionsMixin:
                         f"market {market_value / 100:.2f} C / max {bid_max / 100:.2f} C")
             result = await self._place_bid(item_id, int(market_value), bid_max)
             if result is BidResult.SUCCESS:
-                # Remember this win locally (we have id+name from the event); the
-                # authoritative GET is debounced so a seller-dump storm doesn't fire
-                # one get_active_auctions per win (a top 429 amplifier).
+                # Remember this win locally (we have id+name from the event) BEFORE
+                # releasing the in-flight marker, so a replayed/next outbid can find
+                # the name and defend it.
                 await self._remember_auction(item_id, market_name)
-                await self._refresh_active_auctions()
-            elif result is BidResult.NO_BALANCE:
+        finally:
+            # Release right after the bid: everything below may wait on the rate
+            # limiter, and an outbid arriving meanwhile must not be coalesced away.
+            self._end_chain(item_id)
+
+        if result is BidResult.SUCCESS:
+            # The authoritative GET is debounced so a seller-dump storm doesn't fire
+            # one get_active_auctions per win (a top 429 amplifier). In the
+            # background: it queues at NORMAL priority and must not stall the next
+            # items of this batch (_on_new_item handles them one by one).
+            self._spawn(self._refresh_active_auctions())
+            return
+        try:
+            if result is BidResult.NO_BALANCE:
                 await self._refresh_user_and_filters()
             elif result in (BidResult.SELLER_CAP, BidResult.RATE_LIMITED):
                 # Couldn't bid (seller cap or rate-limit). If this skin's auctions
@@ -81,8 +93,25 @@ class AuctionsMixin:
                 if result is BidResult.SELLER_CAP:
                     # Pause new auctions of this name — skip the rest of the dump.
                     self._name_backoff[market_name] = time.time() + NAME_BACKOFF
-        finally:
-            self._bidding_items.discard(item_id)
+        except Exception as err:
+            # Contain it: _on_new_item handles a batch one item at a time, so a
+            # raise here (metadata 429, websocket down while updating filters)
+            # would drop every remaining item of the batch.
+            logger.error(f"[auction] {item_id} {market_name} follow-up failed: {err!r}")
+
+    def _spawn(self, coro) -> None:
+        """Run a coroutine in the background, holding a strong ref until it ends."""
+        task = asyncio.ensure_future(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _end_chain(self, item_id) -> None:
+        """Release an item's in-flight marker and replay any auction_update that was
+        coalesced away while the chain ran (an outbid during our own POST)."""
+        self._bidding_items.discard(item_id)
+        missed = self._missed_updates.pop(item_id, None)
+        if missed is not None:
+            self._spawn(self._consider_auction_update(missed))
 
     async def _on_auction_update(self, items) -> None:
         await asyncio.gather(*(self._consider_auction_update(i) for i in items))
@@ -119,8 +148,12 @@ class AuctionsMixin:
             return
 
         # Coalesce: a single in-flight chain already escalates this item to the
-        # live highest via next_bid, so drop concurrent updates for it.
+        # live highest via next_bid, so don't start a second one — but keep the
+        # latest update, replayed when the chain ends (_end_chain): if the in-flight
+        # bid lands BELOW this highest (we were outbid during our own POST) nobody
+        # would otherwise answer it.
         if item_id in self._bidding_items:
+            self._missed_updates[item_id] = item
             return
         self._bidding_items.add(item_id)
         try:
@@ -136,7 +169,7 @@ class AuctionsMixin:
             # never falls through to buy-now. Registering it would be pointless (and
             # spams the watch on every outbid). Only _consider_new_item watches.
         finally:
-            self._bidding_items.discard(item_id)
+            self._end_chain(item_id)
 
     async def _on_trade_status(self, items) -> None:
         needs_refresh = False

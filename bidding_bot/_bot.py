@@ -87,6 +87,11 @@ class BiddingBot(ConnectionMixin, AuctionsMixin, BiddingMixin, BuyNowMixin):
         # per batch) are redundant — bidding on them in parallel storms the bid
         # endpoint into a 429 and bids us against ourselves. Coalesce to one chain.
         self._bidding_items: set[int] = set()
+        # Latest auction_update that arrived for an item while its chain was in
+        # flight (coalesced away). Replayed once the chain ends, so an outbid that
+        # landed during our own bid POST is still answered (the stale-event guard
+        # drops it if our bid already tops it).
+        self._missed_updates: dict[int, dict] = {}
         # Skins we couldn't bid on (seller cap or rate-limit), keyed by market_name
         # -> deadline ts (auction end + buffer). Once the deadline passes,
         # _buynow_sweeper sweeps the marketplace for any buy-now listing of that
