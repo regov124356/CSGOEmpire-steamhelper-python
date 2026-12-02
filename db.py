@@ -195,12 +195,22 @@ class DB:
         )
         await self._run(query, (steamid, name, profile_url))
 
+    async def ensure_account(self, account_id: str) -> None:
+        """Register an account id so purchased_skins.account_id can reference it.
+
+        Callers hold the id already (TradeBot's ``label``); this just makes the FK
+        satisfiable without every entry point having to seed the table."""
+        await self._run(
+            "INSERT INTO accounts (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+            (account_id,))
+
     async def add_purchase_skin(self, asset_id: int, market_hash_name: str,
                                 purchase_price_empire: float, purchase_price_float: float,
                                 seller_id: int, empire_tradeoffer_id: int,
                                 steam_tradeoffer_id: int, purchased_date: str,
                                 empire_created_at: str | None,
-                                empire_confirmed_at: str | None) -> bool:
+                                empire_confirmed_at: str | None,
+                                account_id: str | None = None) -> bool:
         # Was the AddPurchasedSkin proc: resolve item_id by name and snapshot our
         # valuation (price_empire/price_float) alongside what we paid. The record is
         # DECOUPLED from the valuation: item_prices is LEFT-joined (so an unpriced
@@ -219,14 +229,15 @@ class DB:
             "INSERT INTO purchased_skins "
             "  (asset_id, item_id, purchase_price_empire, price_empire, "
             "   purchase_price_float, price_float, seller_id, empire_tradeoffer_id, "
-            "   steam_tradeoffer_id, purchased_date, empire_created_at, empire_confirmed_at) "
+            "   steam_tradeoffer_id, purchased_date, empire_created_at, empire_confirmed_at, "
+            "   account_id) "
             # ::text::timestamp keeps the date params text (asyncpg would otherwise infer
             # timestamp from a bare ::timestamp cast and reject the 'Y-m-d H:M:S' str);
             # a NULL param casts through to NULL. COALESCE prefers the live price, then
             # the most recent history point, then NULL.
             "SELECT $1, i.id, $2, COALESCE(ip.price_empire, hist.price_empire), "
             "       $3, COALESCE(ip.price_float, hist.price_float), $4, $5, $6, "
-            "       $7::text::timestamp, $8::text::timestamp, $9::text::timestamp "
+            "       $7::text::timestamp, $8::text::timestamp, $9::text::timestamp, $11 "
             "FROM items i "
             "LEFT JOIN item_prices ip ON ip.item_id = i.id "
             "LEFT JOIN LATERAL ("
@@ -239,7 +250,7 @@ class DB:
         status = await self._run(query, (
             asset_id, _num(purchase_price_empire), _num(purchase_price_float),
             seller_id, empire_tradeoffer_id, steam_tradeoffer_id, purchased_date,
-            empire_created_at, empire_confirmed_at, market_hash_name))
+            empire_created_at, empire_confirmed_at, market_hash_name, account_id))
         # asyncpg execute returns "INSERT <oid> <rows>"; 0 rows => item name unknown.
         rows = int(status.rsplit(" ", 1)[-1]) if status else 0
         return rows > 0

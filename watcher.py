@@ -153,7 +153,13 @@ class AccountWatch:
             await self.bot.check_once(withdrawals)   # accept/dispute the {5,11}
         self.outstanding = outstanding_count(withdrawals)
         self._nearest = nearest_expiry(withdrawals)
-        if self.outstanding == 0:
+        # `done` is the terminal drain condition for a TAIL account. The ACTIVE bidder
+        # keeps creating new trades, so outstanding==0 on it is transient (it just
+        # started, or momentarily between buys) — NOT terminal. Marking it done would
+        # kill acceptance for the whole fill (the watch exits and never sees the SENT
+        # offers the bidder produces seconds later). Only a rotated-off / cold tail
+        # (active=False) may reach done.
+        if self.outstanding == 0 and not self.active:
             self.done = True
 
     def next_delay(self, now: float | None = None) -> float:

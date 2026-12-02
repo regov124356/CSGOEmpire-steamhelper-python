@@ -64,6 +64,18 @@ async def test_tick_drains_to_done():
     assert es.calls == 0
 
 
+async def test_active_watch_not_done_when_empty():
+    # The ACTIVE bidder starts with 0 outstanding and creates trades as it buys, so an
+    # empty tick must NOT mark it done (that would kill acceptance for the whole fill).
+    w, es = _watch([[]])
+    w.active = True
+    await w.tick()
+    assert w.outstanding == 0 and w.done is False        # active -> stays alive
+    w.active = False
+    await w.tick()
+    assert w.done is True                                 # released tail -> drains
+
+
 async def test_next_delay_hot_vs_cold():
     now = 10_000.0
     w, _ = _watch([[]])

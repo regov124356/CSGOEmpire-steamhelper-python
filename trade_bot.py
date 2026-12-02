@@ -124,6 +124,8 @@ class TradeBot:
         # Account tag prefixed onto Telegram alerts (dispute / unrecorded-purchase) so a
         # multi-account fleet's alerts name WHICH account. Empty in single-account use.
         self.label = label
+        # One-shot guard so the accounts row is upserted once per process, not per buy.
+        self._account_registered = False
         # Per-account log identity: every TradeBot line is tagged (source "trade:<account>")
         # so a multi-account fleet's [offers]/[accept]/[recv] logs are separable. Falls
         # back to the shared "trade" logger when unlabelled (single-account).
@@ -282,13 +284,22 @@ class TradeBot:
                                          f"({oe_market_name} from {oe_steam_name}) failed: {err}")
                             break
 
-                        # steampy returns the raw Steam JSON with NO success check. A
-                        # successful accept carries a 'tradeid'; a failed one (e.g. a
-                        # second accept of an already-delivered asset) returns a *truthy*
-                        # error dict like {'strError': '... (28)'}. Gate strictly on
-                        # 'tradeid' so a failed accept never triggers mark-received
-                        # (releasing payment) or a phantom purchase record.
-                        if not (isinstance(accepted, dict) and accepted.get("tradeid")):
+                        # steampy returns the raw Steam JSON with NO success check, and
+                        # the shape differs by path: a direct accept carries a 'tradeid',
+                        # but an offer that needs mobile confirmation is auto-confirmed by
+                        # steampy (needs_mobile_confirmation -> _confirm_transaction) and
+                        # returns the ajaxop confirm response {'success': True} with NO
+                        # 'tradeid'. A failed accept (e.g. a second accept of an already-
+                        # delivered asset) returns a *truthy* error dict like
+                        # {'strError': '... (28)'}. Accept EITHER success shape (tradeid,
+                        # or success:True) but never one carrying strError, so a confirmed
+                        # trade isn't misread as failed (which would skip mark-received /
+                        # the purchase record and later dispute an item we already got).
+                        accepted_ok = (
+                            isinstance(accepted, dict)
+                            and not accepted.get("strError")
+                            and (accepted.get("tradeid") or accepted.get("success") is True))
+                        if not accepted_ok:
                             reason = (accepted.get("strError")
                                       if isinstance(accepted, dict) else accepted)
                             self.log.error(f"[accept] steam offer {so_tradeoffer_id} "
@@ -347,6 +358,12 @@ class TradeBot:
         timestamps."""
         try:
             await self.db.add_seller(steamid=seller_id, name=seller_name, profile_url=profile_url)
+            # `label` IS the account id (fleet_run passes label=rt.account_id), so the
+            # buy can be attributed without new plumbing. Registered once per process
+            # to satisfy the FK; unlabelled (single-account/test) writes stay NULL.
+            if self.label and not self._account_registered:
+                await self.db.ensure_account(self.label)
+                self._account_registered = True
             recorded = await self.db.add_purchase_skin(
                 asset_id=asset_id, market_hash_name=market_name,
                 purchase_price_empire=total_value,
@@ -355,7 +372,8 @@ class TradeBot:
                 steam_tradeoffer_id=steam_tradeoffer_id,
                 purchased_date=self.current_date_str(),
                 empire_created_at=empire_created_at,
-                empire_confirmed_at=empire_confirmed_at)
+                empire_confirmed_at=empire_confirmed_at,
+                account_id=self.label or None)
         except Exception as db_err:
             self.log.error(f"[db] write failed for accepted trade {empire_tradeoffer_id}: {db_err}")
             await self._alert_unrecorded(
