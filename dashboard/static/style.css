@@ -420,3 +420,7 @@ button.small { white-space: nowrap; }
 
 .tabs button { white-space: nowrap; }
 @media (max-width: 1500px) { .tabs button { padding: 0 10px; } .tb-acc .muted { display: none; } .tb-right { gap: 8px; } }
+
+/* section labels inside the in-progress trades panel */
+.mini-sep { font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--muted, #8b93a1); margin: 6px 2px 2px; }

@@ -458,13 +458,14 @@
 
   function dayStats() {
     const k = dayKey(nowS());
-    if (!state.day || state.day.key !== k) state.day = { key: k, bids: 0, outbids: 0, won: 0, fails: 0, skips: new Map() };
+    if (!state.day || state.day.key !== k) state.day = { key: k, bids: 0, outbids: 0, won: 0, buys: 0, buysSum: 0, fails: 0, skips: new Map() };
     return state.day;
   }
   function countDay(ev) {
     if (!isNum(ev.ts) || !isToday(ev.ts)) return;
     const d = dayStats();
-    if (ev.decision === 'bid') d.bids++;
+    if (ev.decision === 'bid' && ev.reason === 'buynow_bought') { d.buys++; if (isNum(ev.market_value)) d.buysSum += ev.market_value; }
+    else if (ev.decision === 'bid') d.bids++;
     else if (ev.decision === 'outbid') d.outbids++;
     else if (ev.decision === 'won') d.won++;
     else if (ev.decision === 'fail') d.fails++;
@@ -833,9 +834,10 @@
     $('ov-tiles').replaceChildren(
       tile('Pula salda', known.length ? fmtC(pool) : '—',
         `${known.length}/${accs.length} kont` + (active && isNum(active.balance) ? ` · aktywne ${fmtC(active.balance)}` : ''), 't-blue'),
-      tile('Bidy dziś', fmtPl(d.bids + d.outbids, 0), `w tym przebicia: ${d.outbids} · błędy: ${d.fails}`, 't-green'),
-      tile('Wygrane dziś', fmtPl(d.won, 0), 'wg zdarzeń feedu', 't-purple'),
-      tile('Zakupy dziś', fmtPl(pt.n, 0), `suma ${fmtC(pt.sum)}`),
+      tile('Bidy na aukcjach dziś', fmtPl(d.bids + d.outbids, 0), `w tym przebicia: ${d.outbids} · błędy: ${d.fails}`, 't-green'),
+      tile('Wygrane aukcje dziś', fmtPl(d.won, 0), 'aukcje zakończone na nas', 't-purple'),
+      tile('Zakupy buy-now dziś', fmtPl(d.buys, 0), `suma ${fmtC(d.buysSum)}`, 't-blue'),
+      tile('Odebrane dziś', fmtPl(pt.n, 0), `w bazie · suma ${fmtC(pt.sum)}`),
       tile('Najczęstsze powody pominięcia', null, topSkips.length ? null : 'brak pominięć dziś', '',
         topSkips.length ? h('ul', { class: 't-list' }, topSkips.map(([r, n]) =>
           h('li', { title: r }, h('span', { text: reasonLabel(r) }), h('b', { text: String(n) })))) : null),
@@ -898,16 +900,46 @@
       h('div', { class: 'm-right' }, right)), rec);
   }
 
+  // Bought, but the seller hasn't sent the Steam offer yet (INIT/PROCESSING/
+  // CONFIRMING/SENDING) — buy-now gives the seller up to 12h, auctions ~30 min.
+  const PRESEND_STATUSES = new Set([0, 2, 3, 4]);
+  function pendingTrades() {
+    const out = [];
+    for (const [acc, list] of Object.entries(state.trades || {})) {
+      if (Array.isArray(list)) for (const t of list) if (PRESEND_STATUSES.has(t.status)) out.push({ acc, t });
+    }
+    return out.sort((a, b) => (a.t.expires_at ?? Infinity) - (b.t.expires_at ?? Infinity));
+  }
+
   function renderOvSent() {
-    const list = sentTrades();
+    const sent = sentTrades();
+    const pending = pendingTrades();
     const box = $('ov-sent');
-    if (!list.length) { box.replaceChildren(emptyState('Brak ofert czekających na akceptację – wszystko pod kontrolą.', '✓')); return; }
-    box.replaceChildren(...list.slice(0, 8).map(({ acc, t }) => miniItem(t,
-      [h('span', { text: acc }), h('span', { text: fmtC(t.value) }), t.partner_name ? h('span', { text: '→ ' + t.partner_name }) : null],
-      [h('div', { class: 'small muted', text: 'okno sporu za' }),
-        countdown(t.dispute_window_at, { warn: DISPUTE_WARN_S, warnRow: '.mini' }),
-        h('div', { class: 'small muted' }, 'wygasa ', countdown(t.expires_at))],
-      'sent')));
+    const count = $('ov-sent-count');
+    if (count) count.textContent = (sent.length || pending.length)
+      ? `${sent.length} do akceptacji · ${pending.length} w drodze` : '';
+    if (!sent.length && !pending.length) {
+      box.replaceChildren(emptyState('Nic w toku – brak ofert do akceptacji i zakupów w drodze.', '✓'));
+      return;
+    }
+    const items = [];
+    if (sent.length) {
+      items.push(h('div', { class: 'mini-sep', text: 'Do akceptacji (oferta Steam czeka na nas)' }));
+      items.push(...sent.slice(0, 8).map(({ acc, t }) => miniItem(t,
+        [h('span', { text: acc }), h('span', { text: fmtC(t.value) }), t.partner_name ? h('span', { text: '→ ' + t.partner_name }) : null],
+        [h('div', { class: 'small muted', text: 'okno sporu za' }),
+          countdown(t.dispute_window_at, { warn: DISPUTE_WARN_S, warnRow: '.mini' }),
+          h('div', { class: 'small muted' }, 'wygasa ', countdown(t.expires_at))],
+        'sent')));
+    }
+    if (pending.length) {
+      items.push(h('div', { class: 'mini-sep', text: 'W drodze (czeka na wysłanie przez sprzedawcę)' }));
+      items.push(...pending.slice(0, 8).map(({ acc, t }) => miniItem(t,
+        [h('span', { text: acc }), h('span', { text: fmtC(t.value) }), pill(t.status_name || String(t.status), 'muted')],
+        [h('div', { class: 'small muted', text: 'wygasa za' }), countdown(t.expires_at)])));
+      if (pending.length > 8) items.push(h('a', { class: 'link small', href: '#trades', dataset: { goto: 'trades' }, text: `+ ${pending.length - 8} więcej →` }));
+    }
+    box.replaceChildren(...items);
   }
 
   function auctionRows() {

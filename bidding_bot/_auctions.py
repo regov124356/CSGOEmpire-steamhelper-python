@@ -241,6 +241,25 @@ class AuctionsMixin:
                 for i in items if i.get("id") is not None])
         await asyncio.gather(*(self._consider_auction_update(i) for i in items))
 
+    def _feed_auction_won(self, data: dict, status) -> None:
+        """A withdrawal created for an auction we were bidding on = we won it.
+        Emitted once per item, on its first pre-send status (dashboard counter)."""
+        if self._dash is None or status not in (0, 2, 3, 4):
+            return
+        item_id = data.get("item_id") or (data.get("item") or {}).get("id")
+        if item_id is None or item_id not in self._my_bids:
+            return
+        won = self.__dict__.setdefault("_won_reported", set())
+        if item_id in won:
+            return
+        won.add(item_id)
+        item = data.get("item") or {}
+        self._feed({"id": item_id, "market_name": item.get("market_name"),
+                    "market_value": data.get("total_value"),
+                    "icon_url": item.get("icon_url"), "name_color": item.get("name_color")},
+                   "won", "auction_won",
+                   detail=f"{(data.get('total_value') or 0) / 100:.2f} C")
+
     async def _on_deleted_item(self, items) -> None:
         """A listing left the market (sold, won or withdrawn) — history only."""
         if self._dash is None:
@@ -347,6 +366,7 @@ class AuctionsMixin:
 
             if item.get("type") != "withdrawal":
                 continue
+            self._feed_auction_won(data, status)
             if status in TRADE_SLOT_FREED_STATUSES:
                 freed_slot = True
             if status == 5:
