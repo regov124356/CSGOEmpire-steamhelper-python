@@ -31,16 +31,23 @@ class BuyNowMixin:
     async def _buynow_sweeper(self) -> None:
         """Background loop: once a watched skin's deadline passes, sweep the market
         for any buy-now listing of it below our valuation and buy it (see
-        _scan_market_deal). Cancelled on shutdown."""
+        _scan_market_deal). Cancelled on shutdown. Survives any error: one bad pass
+        (websocket down mid-refresh, odd API response) used to end the task for the
+        rest of the process, silently switching the buy-now fallback off."""
         try:
             while True:
                 await asyncio.sleep(BUYNOW_SWEEP_INTERVAL)
-                now = time.time()
-                due = [name for name, dl in self._buynow_watch.items()
-                       if now >= dl]
-                for name in due:
-                    self._buynow_watch.pop(name, None)
-                    await self._scan_market_deal(name)
+                try:
+                    now = time.time()
+                    due = [name for name, dl in self._buynow_watch.items()
+                           if now >= dl]
+                    for name in due:
+                        self._buynow_watch.pop(name, None)
+                        await self._scan_market_deal(name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.exception(f"[buynow] sweeper pass failed: {e!r} — continuing")
         except asyncio.CancelledError:
             pass
 
@@ -79,8 +86,6 @@ class BuyNowMixin:
             # overshoot (a buy-now never enters _my_bids, so winning_bids_held
             # won't reflect it).
             self._cap.note_acquired()
-            await self._refresh_user_and_filters()
-            return BuyResult.BOUGHT
         except CSGOEmpireError as err:
             payload = err.payload if isinstance(err.payload, dict) else {}
             msg = payload.get("message", "")
@@ -98,6 +103,16 @@ class BuyNowMixin:
             logger.info(f"[buynow] {item_id} {market_name} not bought — "
                         f"{msg or err}")
             return BuyResult.FAILED
+        # Outside the withdraw try: the item IS bought. A failed balance/filter
+        # refresh here used to fall into the except above and be reported as "not
+        # bought" (FAILED) for an item we actually own.
+        try:
+            await self._refresh_user_and_filters()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[buynow] post-buy balance refresh failed: {e!r}")
+        return BuyResult.BOUGHT
 
     # ------------------------------------------------------------------ #
     # market deal scan (standing buy-now listings below our valuation)
@@ -125,6 +140,12 @@ class BuyNowMixin:
         self._scanning.add(market_name)
         try:
             await self._scan_market_deal_impl(market_name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # Contain it here: every caller (sweeper loop, trade_status handler,
+            # first-price task) would otherwise lose the rest of its work.
+            logger.exception(f"[buynow] market scan for {market_name} failed: {e!r}")
         finally:
             self._scanning.discard(market_name)
 

@@ -65,7 +65,8 @@ async def _run(cfg: dict, stop_event) -> None:
         await subscriber.start()
         logger.info(f"[cache] seeded {subscriber.count} items from Redis")
 
-        sub_task = asyncio.ensure_future(subscriber.listen())
+        # Supervised: reconnects + re-seeds on any Redis failure (see PriceSubscriber.run).
+        sub_task = asyncio.ensure_future(subscriber.run())
         # Rebuild Telegram in-child (the parent's instance can't cross the spawn
         # boundary); used only for inventory-cap pause/resume alerts. Skipped if no
         # token was passed.
@@ -82,9 +83,18 @@ async def _run(cfg: dict, stop_event) -> None:
         bidder_task = asyncio.ensure_future(bidder.run())
 
         # Watch the cross-process stop flag (sync mp.Event; poll, don't block).
+        # Exit if EITHER task ends: a bidder that keeps running on a dead price feed
+        # would bid on frozen prices. Exiting lets the parent's orchestrator see the
+        # process gone and restart it cleanly.
         try:
-            while not stop_event.is_set() and not bidder_task.done():
+            while (not stop_event.is_set() and not bidder_task.done()
+                   and not sub_task.done()):
                 await asyncio.sleep(0.5)
+            for name, t in (("bidder", bidder_task), ("price subscriber", sub_task)):
+                if t.done() and not t.cancelled():
+                    exc = t.exception()
+                    logger.error(f"[bidder-proc] {name} task ended unexpectedly: "
+                                 f"{exc!r} — exiting so the bidder gets restarted")
         finally:
             logger.info("[shutdown] stop signal — stopping bidder")
             await bidder.stop()

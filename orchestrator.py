@@ -27,6 +27,27 @@ MIN_POOL_COINCENTS = 100
 # Cap-state older than this is "unknown" (the bidder stopped publishing) — never a
 # rotation trigger; the orchestrator waits rather than rotate off a possibly-fine account.
 CAP_STATE_STALE_TTL = 660.0
+# A bidder that died (process exited) or hung (alive but no cap state for
+# CAP_STATE_STALE_TTL) is restarted this many times per fill, waiting
+# BIDDER_RESTART_DELAY between tries; past that the run gives up (raises) and the fleet
+# falls back to alert + drain.
+MAX_BIDDER_RESTARTS = 3
+BIDDER_RESTART_DELAY = 60.0
+# Alert once the bidder has been failing safe (no fresh inventory snapshot => every buy
+# blocked) for this long — it will never cap, so the fill silently stalls otherwise.
+SNAPSHOT_STALE_ALERT_AFTER = 900.0
+
+
+def parse_snapshot_fresh(raw):
+    """``snapshot_fresh`` from the bidder's cap state: True/False, or None when the
+    state is absent/unparseable or predates the field."""
+    if raw is None:
+        return None
+    try:
+        val = json.loads(raw).get("snapshot_fresh")
+    except (ValueError, AttributeError, TypeError):
+        return None
+    return None if val is None else bool(val)
 
 
 def build_plan(census_results: list) -> list:
@@ -128,6 +149,10 @@ class Orchestrator:
                  sustain: float = ROTATE_SUSTAIN_SECONDS, poll_interval: float = 10.0,
                  min_pool: int = MIN_POOL_COINCENTS,
                  cap_stale_ttl: float = CAP_STATE_STALE_TTL,
+                 alert=None,
+                 max_bidder_restarts: int = MAX_BIDDER_RESTARTS,
+                 bidder_restart_delay: float = BIDDER_RESTART_DELAY,
+                 snapshot_stale_alert_after: float = SNAPSHOT_STALE_ALERT_AFTER,
                  now_fn=time.time):
         self.handles = handles
         self.fleet = fleet
@@ -145,8 +170,35 @@ class Orchestrator:
         self.poll_interval = poll_interval
         self.min_pool = min_pool
         self.cap_stale_ttl = cap_stale_ttl
+        # Sync, fire-and-forget operator alert (Telegram in production); None = log only.
+        self.alert = alert
+        self.max_bidder_restarts = max_bidder_restarts
+        self.bidder_restart_delay = bidder_restart_delay
+        self.snapshot_stale_alert_after = snapshot_stale_alert_after
         self._now = now_fn
         self._watched: set[str] = set()
+
+    def _alert(self, message: str) -> None:
+        logger.error(f"[orch] {message}")
+        if self.alert is not None:
+            try:
+                self.alert(message)
+            except Exception as e:
+                logger.error(f"[orch] alert failed: {e!r}")
+
+    def _bidder_alive(self, handle: AccountHandle) -> bool:
+        """Ask the filler whether the account's bidder process is still running. A
+        filler without the probe (older fakes) is assumed alive."""
+        probe = getattr(self.filler, "is_alive", None)
+        return True if probe is None else bool(probe(handle))
+
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        """Sleep, waking early on ``stop``. True if stop was requested."""
+        try:
+            await asyncio.wait_for(self.stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return self.stop.is_set()
 
     # -- watches ---------------------------------------------------------------
     def _ensure_watch(self, handle: AccountHandle, *, hot: bool) -> None:
@@ -214,11 +266,21 @@ class Orchestrator:
     # -- fill / rotation -------------------------------------------------------
     async def _await_cap_or_stop(self, active: AccountHandle) -> str:
         """Poll the active account's cap state until it is sustainedly capped
-        ('capped') or an external stop is requested ('stop')."""
+        ('capped'), an external stop is requested ('stop'), or the bidder is gone
+        ('dead': its process exited, or it published no cap state for
+        ``cap_stale_ttl`` — a hung bidder). Also alerts (once per episode) when the
+        bidder has been failing safe on a stale inventory snapshot for too long."""
         mon = CapMonitor(self.sustain)
+        started = self._now()
+        last_fresh = started          # last time we saw a fresh cap state
+        snap_stale_since = None
+        snap_alerted = False
         while True:
             if self.stop.is_set():
                 return "stop"
+            if not self._bidder_alive(active):
+                logger.error(f"[orch] {active.account_id} bidder process is not running")
+                return "dead"
             try:
                 raw = await self.cap_source(active)
             except Exception as e:
@@ -228,7 +290,29 @@ class Orchestrator:
                                f"failed: {e!r} — retrying next poll")
                 raw = None
             now = self._now()
-            stopped, _fresh = parse_cap_state(raw, now, stale_ttl=self.cap_stale_ttl)
+            stopped, fresh = parse_cap_state(raw, now, stale_ttl=self.cap_stale_ttl)
+            if fresh:
+                last_fresh = now
+            elif now - last_fresh > self.cap_stale_ttl:
+                logger.error(f"[orch] {active.account_id} bidder published no cap state "
+                             f"for {now - last_fresh:.0f}s — treating it as hung")
+                return "dead"
+            snap = parse_snapshot_fresh(raw) if fresh else None
+            if snap is False:
+                if snap_stale_since is None:
+                    snap_stale_since = now
+                if (not snap_alerted
+                        and now - snap_stale_since >= self.snapshot_stale_alert_after):
+                    self._alert(f"⚠️ {active.account_id}: bidder blocked for "
+                                f"{(now - snap_stale_since) / 60:.0f} min — no fresh "
+                                f"inventory snapshot (Steam inventory count failing?)")
+                    snap_alerted = True
+            elif snap is True:
+                if snap_alerted:
+                    self._alert(f"✅ {active.account_id}: inventory snapshot fresh again "
+                                f"— bidder unblocked")
+                snap_stale_since = None
+                snap_alerted = False
             mon.update(stopped, now)
             if mon.should_rotate(now):
                 logger.info(f"[orch] {active.account_id} capped (sustained "
@@ -265,7 +349,7 @@ class Orchestrator:
                 # the finally still stops whatever did start and unpins the watch, so
                 # the account can drain instead of staying pinned active forever.
                 await self.filler.start(active)
-                outcome = await self._await_cap_or_stop(active)
+                outcome = await self._fill_until_done(active)
             finally:
                 await self.filler.stop(active)
                 if self.deactivate_watch is not None:
@@ -274,6 +358,28 @@ class Orchestrator:
                 logger.info("[orch] stop requested — halting fills, draining trades")
                 break
         await self._drain_and_exit()
+
+    async def _fill_until_done(self, active: AccountHandle) -> str:
+        """Run the active account's fill until capped or stopped, restarting a dead or
+        hung bidder up to ``max_bidder_restarts`` times (alerting each time). Raises
+        once the budget is spent — the caller's finally stops the filler, and
+        run_fleet turns the exception into alert + drain."""
+        restarts = 0
+        while True:
+            outcome = await self._await_cap_or_stop(active)
+            if outcome != "dead":
+                return outcome
+            if restarts >= self.max_bidder_restarts:
+                raise RuntimeError(
+                    f"bidder for {active.account_id} keeps dying — gave up after "
+                    f"{restarts} restart(s)")
+            restarts += 1
+            self._alert(f"⚠️ {active.account_id}: bidder died/hung — restarting "
+                        f"({restarts}/{self.max_bidder_restarts})")
+            await self.filler.stop(active)
+            if await self._sleep_or_stop(self.bidder_restart_delay):
+                return "stop"
+            await self.filler.start(active)
 
     async def _drain_and_exit(self) -> None:
         """Keep the fleet watcher accepting until every account reports 0 outstanding,

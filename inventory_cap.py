@@ -162,8 +162,12 @@ class InventoryCap:
         ``state_key`` (single-account run)."""
         if self.state_key is None:
             return
+        # snapshot_fresh=False means the bidder is failing safe (blocking every buy)
+        # because the inventory publisher stopped feeding it — the orchestrator alerts
+        # on a sustained False instead of waiting forever for a cap that can't come.
         await self.redis.set(self.state_key, json.dumps(
-            {"used": self._last_used, "stopped": self._stopped, "ts": time.time()}))
+            {"used": self._last_used, "stopped": self._stopped, "ts": time.time(),
+             "snapshot_fresh": not self._is_stale()}))
 
     # ------------------------------------------------------------------ #
     # accounting + gate

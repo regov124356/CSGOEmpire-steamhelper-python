@@ -280,6 +280,109 @@ async def test_cap_read_error_does_not_abort():
     assert fleet.drained and world.stopped == ["a"]
 
 
+class DyingBidderWorld(FakeWorld):
+    """Bidder 'dies' right after each start for the first ``deaths`` starts; after
+    that it runs and caps normally. Never-capping until healthy."""
+
+    def __init__(self, balances, deaths):
+        super().__init__(balances)
+        self.deaths = deaths
+        self.alive = False
+
+    async def start(self, h):
+        self.started.append(h.account_id)
+        if len(self.started) > self.deaths:
+            self.alive = True
+            self.capped.add(h.account_id)
+        else:
+            self.alive = False
+
+    def is_alive(self, h):
+        return self.alive
+
+
+def _alerts():
+    sent = []
+    return sent, sent.append
+
+
+async def test_dead_bidder_is_restarted_and_alerted():
+    world = DyingBidderWorld({"a": 50_000}, deaths=2)
+    fleet = FakeFleet()
+    sent, alert = _alerts()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    await _orch([h], world, fleet, alert=alert, bidder_restart_delay=0.0).run()
+    assert world.started == ["a", "a", "a"]          # 2 restarts, then healthy
+    assert len([m for m in sent if "restarting" in m]) == 2
+    assert fleet.drained
+
+
+async def test_bidder_that_keeps_dying_gives_up():
+    world = DyingBidderWorld({"a": 50_000}, deaths=99)
+    fleet = FakeFleet()
+    sent, alert = _alerts()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    raised = False
+    try:
+        await _orch([h], world, fleet, alert=alert, bidder_restart_delay=0.0,
+                    max_bidder_restarts=2).run()
+    except RuntimeError as e:
+        raised = "keeps dying" in str(e)
+    assert raised                                    # -> run_fleet alert + drain
+    assert world.started == ["a", "a", "a"]          # first start + 2 restarts
+    assert world.stopped[-1] == "a" and world.deactivated == ["a"]
+
+
+class SilentBidderWorld(FakeWorld):
+    """Process alive but publishes no cap state (hung)."""
+
+    def __init__(self, balances):
+        super().__init__(balances)
+
+    async def start(self, h):
+        self.started.append(h.account_id)
+
+    async def cap_source(self, h):
+        return None
+
+    def is_alive(self, h):
+        return True
+
+
+async def test_hung_bidder_without_cap_state_is_restarted():
+    world = SilentBidderWorld({"a": 50_000})
+    fleet = FakeFleet()
+    sent, alert = _alerts()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    try:
+        await _orch([h], world, fleet, alert=alert, bidder_restart_delay=0.0,
+                    max_bidder_restarts=1, cap_stale_ttl=0.01).run()
+    except RuntimeError:
+        pass
+    assert world.started == ["a", "a"]               # hang detected -> restarted once
+
+
+class StaleSnapshotWorld(NoCapWorld):
+    async def cap_source(self, h):
+        return json.dumps({"used": 10, "stopped": False, "ts": time.time(),
+                           "snapshot_fresh": False})
+
+
+async def test_stale_snapshot_alerts_once():
+    world = StaleSnapshotWorld({"a": 50_000})
+    fleet = FakeFleet()
+    sent, alert = _alerts()
+    stop = asyncio.Event()
+    h = AccountHandle("a", 1, free_space=800, balance=50_000)
+    orch = _orch([h], world, fleet, alert=alert, stop=stop,
+                 snapshot_stale_alert_after=0.0)
+    task = asyncio.ensure_future(orch.run())
+    await asyncio.sleep(0.05)
+    stop.set()
+    await task
+    assert len([m for m in sent if "no fresh inventory snapshot" in m]) == 1
+
+
 async def _run():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and asyncio.iscoroutinefunction(v)]

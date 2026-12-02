@@ -19,6 +19,7 @@ freshness clock) so PRICE_MAX_AGE staleness checks work unchanged.
 Phase 0 ships only the publisher; the subscriber lands with the bidder process.
 """
 
+import asyncio
 import json
 from datetime import datetime
 from typing import Any, Optional
@@ -30,6 +31,14 @@ from price_cache import PriceCache
 
 PRICES_HASH = "prices"
 PRICES_CHANNEL = "prices:updates"
+
+# Subscriber liveness (see PriceSubscriber.listen/run).
+SUB_POLL_TIMEOUT = 1.0     # get_message wait per poll
+SUB_PING_EVERY = 30.0      # PING the pub/sub link after this much silence
+SUB_DEAD_AFTER = 90.0      # nothing received (not even PONG) this long => reconnect
+SUB_RESYNC_EVERY = 600.0   # re-seed from the snapshot hash this often anyway
+SUB_BACKOFF_MIN = 1.0
+SUB_BACKOFF_MAX = 60.0
 
 
 def _message(market_name: str, price_empire: int, updated_at: datetime) -> str:
@@ -97,10 +106,67 @@ class PriceSubscriber:
         self.count = len(rows)
 
     async def listen(self) -> None:
-        """Apply live price deltas until cancelled."""
-        async for msg in self._pubsub.listen():
-            if msg.get("type") == "message":
-                self._apply(msg["data"])
+        """Apply live price deltas until the connection fails (raises) or goes
+        silent. A plain ``pubsub.listen()`` blocks forever on a half-open TCP link, so
+        this polls with a timeout, PINGs the pub/sub connection when idle and raises
+        ``ConnectionError`` if nothing at all (not even the PONG) comes back."""
+        loop = asyncio.get_running_loop()
+        last_rx = loop.time()
+        last_ping = last_rx
+        while True:
+            msg = await self._pubsub.get_message(timeout=SUB_POLL_TIMEOUT)
+            now = loop.time()
+            if msg is not None:
+                last_rx = now
+                if msg.get("type") == "message":
+                    self._apply(msg["data"])
+                continue
+            if now - last_rx > SUB_DEAD_AFTER:
+                raise ConnectionError(
+                    f"price bus silent for {now - last_rx:.0f}s (no data, no PONG)")
+            if now - last_ping >= SUB_PING_EVERY:
+                await self._pubsub.ping()
+                last_ping = now
+
+    async def run(self) -> None:
+        """Supervised listen(): on any failure, back off, reconnect and RE-SEED from
+        the snapshot hash (catching up every update missed while disconnected — via
+        warm(), so it doesn't fire a market scan per skin). Also re-seeds every
+        SUB_RESYNC_EVERY as a safety net. Only cancellation ends it, so the bidder
+        can't be left pricing off a frozen cache (which stops all bidding ~1h later
+        once every price is past PRICE_MAX_AGE)."""
+        backoff = SUB_BACKOFF_MIN
+        while True:
+            try:
+                await asyncio.wait_for(self.listen(), timeout=SUB_RESYNC_EVERY)
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                backoff = SUB_BACKOFF_MIN          # routine resync, link was healthy
+            except Exception as e:
+                logger.error(f"[pricebus] subscriber failed: {e!r} — reconnecting "
+                             f"in {backoff:.0f}s")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, SUB_BACKOFF_MAX)
+            try:
+                await self._reconnect()
+                logger.info(f"[pricebus] resubscribed + re-seeded {self.count} prices")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"[pricebus] reconnect failed: {e!r}")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, SUB_BACKOFF_MAX)
+
+    async def _reconnect(self) -> None:
+        old = self._pubsub
+        self._pubsub = None
+        if old is not None:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+        await self.start()
 
     def _apply(self, raw: bytes) -> None:
         parsed = self._parse(raw)

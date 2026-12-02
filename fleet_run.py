@@ -174,6 +174,13 @@ class BidderFiller:
     async def stop(self, handle) -> None:
         await self._stop_id(handle.account_id)
 
+    def is_alive(self, handle) -> bool:
+        """True while the account's bidder subprocess is running. The orchestrator
+        polls this so a crashed bidder gets restarted instead of leaving the pool idle
+        (a dead bidder never publishes a cap, so the fill would never rotate)."""
+        pair = self._procs.get(handle.account_id)
+        return pair is not None and pair[0].is_alive()
+
     async def _stop_id(self, aid: str) -> None:
         pair = self._procs.pop(aid, None)
         if pair is not None:
@@ -194,6 +201,20 @@ class BidderFiller:
         for aid in list(self._procs.keys()) + \
                 [a for a in self._publishers if a not in self._procs]:
             await self._stop_id(aid)
+
+
+def _telegram_alerter(telegram):
+    """Sync fire-and-forget alert callable for the Orchestrator (None if no Telegram).
+    Holds strong refs to the send tasks — asyncio keeps only weak ones."""
+    if telegram is None:
+        return None
+    pending: set = set()
+
+    def alert(message: str) -> None:
+        task = asyncio.ensure_future(telegram.send_message(message))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+    return alert
 
 
 def _token_getter(rt: "AccountRuntime", steam_rl):
@@ -379,6 +400,7 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
             handles, fleet, tipper=tipper, balance_of=balance_of, filler=filler,
             cap_source=cap_source, add_watch=add_watch, activate_watch=activate_watch,
             deactivate_watch=deactivate_watch, stop=stop,
+            alert=_telegram_alerter(telegram),
             sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
             poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
 

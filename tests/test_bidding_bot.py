@@ -400,6 +400,58 @@ async def test_scan_no_deals_disarms_retry():
 
 
 # --------------------------------------------------------------------------- #
+# buy-now resilience (a failing pass must not kill the fallback)
+# --------------------------------------------------------------------------- #
+async def test_buy_now_bought_even_if_post_buy_refresh_fails():
+    e = MarketEmpire([])
+    bot = scan_bot(e, balance=10_000, price_row=None)
+
+    async def boom():
+        raise CSGOEmpireError("metadata 429", status=429, payload={})
+    bot._refresh_user_and_filters = boom
+    r = await bot._buy_now(5, "AK", 100)
+    assert r is BuyResult.BOUGHT                    # was misreported as FAILED
+    assert e.bought == [(5, 100)] and bot._cap.acquired == 1
+
+
+async def test_scan_market_deal_contains_errors():
+    bot = BiddingBot.__new__(BiddingBot)
+    bot._scanning = set()
+
+    async def impl(name):
+        raise AttributeError("'str' object has no attribute 'get'")
+    bot._scan_market_deal_impl = impl
+    await bot._scan_market_deal("AK")               # must not raise
+    assert bot._scanning == set()                   # in-flight marker released
+
+
+async def test_buynow_sweeper_survives_failing_pass():
+    import bidding_bot._buynow as bn
+    bot = BiddingBot.__new__(BiddingBot)
+    bot._buynow_watch = {"A": 0, "B": 0}
+    scanned = []
+
+    async def scan(name):
+        scanned.append(name)
+        if name == "A":
+            raise RuntimeError("websocket down")
+    bot._scan_market_deal = scan
+    orig = bn.BUYNOW_SWEEP_INTERVAL
+    bn.BUYNOW_SWEEP_INTERVAL = 0.001
+    try:
+        task = asyncio.ensure_future(bot._buynow_sweeper())
+        await asyncio.sleep(0.02)
+        bot._buynow_watch["C"] = 0                  # armed after the failure
+        await asyncio.sleep(0.02)
+        assert not task.done()                      # loop still alive
+        assert "C" in scanned
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    finally:
+        bn.BUYNOW_SWEEP_INTERVAL = orig
+
+
+# --------------------------------------------------------------------------- #
 # harness
 # --------------------------------------------------------------------------- #
 async def _run():
