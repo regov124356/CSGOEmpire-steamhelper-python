@@ -51,6 +51,7 @@
     rate_limited: 'limit API',
     no_balance: 'brak salda',
     max_offer_cap: 'aukcja na suficie ceny (kara dla sprzedawcy)',
+    auction_finished: 'aukcja już zakończona (kupiona/zdjęta)',
     outside_filter: 'poza filtrem bidera',
     outbid: 'przebici',
     not_auction: 'oferta kup-teraz (nie aukcja)',

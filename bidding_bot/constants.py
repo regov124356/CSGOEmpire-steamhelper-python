@@ -78,6 +78,9 @@ ERR_SELLER_UNAVAILABLE = "This seller cannot trade with you at the moment"
 # Server's way of saying we're already winning this auction — terminal success,
 # not an error: there is nothing to escalate.
 ERR_ALREADY_HIGHEST = "Your current offer is already the highest one!"
+# The auction ended (often seconds after it appeared: bought outright or pulled by
+# the seller). Terminal — stop the chain and ignore its late auction_updates.
+ERR_AUCTION_FINISHED = "auction already finished"
 
 
 class BidResult(Enum):
@@ -87,6 +90,7 @@ class BidResult(Enum):
     SELLER_CAP = 3
     RATE_LIMITED = 4
     INV_CAPPED = 5   # blocked by the inventory cap (Steam item-limit guard)
+    FINISHED = 6     # the auction already ended — nothing left to bid on
 
 
 class BuyResult(Enum):
@@ -108,6 +112,6 @@ __all__ = [
     "BUYNOW_RETRY_MAX_AGE", "TRADE_SLOT_FREED_STATUSES", "MARKET_SCAN_PER_PAGE",
     "BALANCE_TTL", "AUCTIONS_REFRESH_INTERVAL", "NAME_BACKOFF",
     "ERR_ONE_TRADE", "ERR_NO_BALANCE", "ERR_OUTBID", "ERR_SELLER_CAP",
-    "ERR_SELLER_UNAVAILABLE", "ERR_ALREADY_HIGHEST",
+    "ERR_SELLER_UNAVAILABLE", "ERR_ALREADY_HIGHEST", "ERR_AUCTION_FINISHED",
     "BidResult", "BuyResult",
 ]

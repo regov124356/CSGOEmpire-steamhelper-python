@@ -38,7 +38,21 @@ HOT_DURATION = 33 * 60      # after a bidder leaves, poll hot for this long
 HOT_INTERVAL = 90.0         # hot cadence (fast auction sends land within ~30 min)
 COLD_INTERVAL = 30 * 60.0   # cold cadence for the long buy-now tail
 DISPUTE_INTERVAL = 60.0     # tight cadence once inside a withdrawal's dispute window
+# Cap for a cold account that still has a trade in flight (pre-send or SENT): the
+# seller may send the Steam offer any time in its ~12h buy-now window, and an offer
+# left unaccepted for 30 min can be cancelled by the seller. An Empire poll is cheap;
+# Steam is only touched once something is actionable.
+PENDING_INTERVAL = 5 * 60.0
 MIN_SLEEP = 5.0             # never busy-loop
+
+# Statuses that make a cold account poll at PENDING_INTERVAL (not DISPUTED 11 nor
+# ERROR -1: nothing more is going to arrive for those).
+PENDING_STATUSES = frozenset(PRESEND_STATUSES | {5})
+
+
+def has_pending(withdrawals) -> bool:
+    """True if a withdrawal still waits on the seller or on our accept."""
+    return any(w.get("status") in PENDING_STATUSES for w in withdrawals)
 
 
 def is_outstanding(status) -> bool:
@@ -76,7 +90,9 @@ def next_poll_delay(now: float, in_hot_phase: bool, nearest_exp, *,
                     cold_interval: float = COLD_INTERVAL,
                     dispute_threshold: float = DISPUTE_THRESHOLD_SECONDS,
                     dispute_interval: float = DISPUTE_INTERVAL,
-                    min_sleep: float = MIN_SLEEP) -> float:
+                    min_sleep: float = MIN_SLEEP,
+                    pending: bool = False,
+                    pending_interval: float = PENDING_INTERVAL) -> float:
     """Seconds to sleep before the next poll of an account.
 
     Tiered: hot right after the bidder leaves, cold in the tail — but a HARD floor so
@@ -84,6 +100,8 @@ def next_poll_delay(now: float, in_hot_phase: bool, nearest_exp, *,
     ``dispute_threshold`` (~9 min) of its expiry; so if a nearest expiry exists, don't
     sleep past when that window opens, and once inside it poll tightly."""
     sleep = hot_interval if in_hot_phase else cold_interval
+    if pending:
+        sleep = min(sleep, pending_interval)
     if nearest_exp is not None:
         window_opens_in = (nearest_exp - dispute_threshold) - now
         if window_opens_in <= 0:
@@ -121,6 +139,7 @@ class AccountWatch:
         self.active = active
         self.outstanding: int | None = None
         self._nearest = None
+        self._pending = False
         self.done = False
         # Set by wake(): cuts the current sleep short so a cadence change (e.g. the
         # account just became the active bidder) applies NOW, not after a cold sleep.
@@ -153,6 +172,7 @@ class AccountWatch:
             await self.bot.check_once(withdrawals)   # accept/dispute the {5,11}
         self.outstanding = outstanding_count(withdrawals)
         self._nearest = nearest_expiry(withdrawals)
+        self._pending = has_pending(withdrawals)
         # `done` is the terminal drain condition for a TAIL account. The ACTIVE bidder
         # keeps creating new trades, so outstanding==0 on it is transient (it just
         # started, or momentarily between buys) — NOT terminal. Marking it done would
@@ -165,7 +185,7 @@ class AccountWatch:
     def next_delay(self, now: float | None = None) -> float:
         now = time.time() if now is None else now
         in_hot = self.active or (now - self.left_at) < HOT_DURATION
-        return next_poll_delay(now, in_hot, self._nearest)
+        return next_poll_delay(now, in_hot, self._nearest, pending=self._pending)
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set() and not self.done:

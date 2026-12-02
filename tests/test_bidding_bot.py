@@ -556,3 +556,17 @@ async def _run():
 
 if __name__ == "__main__":
     asyncio.run(_run())
+
+
+async def test_place_bid_auction_finished_drops_it():
+    e = BidEmpire([("err", 400, "This auction already finished.", None)])
+    bot = bid_bot(e, held={11: 90})
+    bot._auction_info = {11: {"ends_at": 1, "max": 200}}
+    r = await bot._place_bid(11, 100, bid_max=200)
+    assert r is BidResult.FINISHED
+    assert 11 not in bot._my_bids and 11 not in bot._auction_info
+    assert 11 in bot._finished_auctions
+    # a late auction_update for it is ignored (no second POST)
+    await bot._consider_auction_update({"id": 11, "auction_highest_bid": 120,
+                                        "auction_highest_bidder": 999})
+    assert e.calls == 1

@@ -95,6 +95,8 @@ class BiddingBot(ConnectionMixin, AuctionsMixin, BiddingMixin, BuyNowMixin):
         # make us re-bid against our own winning bid. Guarding on this stops that
         # self-escalation while still reacting to genuine higher competitors.
         self._my_bids: dict[int, int] = {}  # auction id -> our last placed bid
+        # Auctions Empire told us already ended: their late auction_updates are ignored.
+        self._finished_auctions: set = set()
         # Items with an in-flight bid chain. A single _place_bid already escalates
         # to the current highest via the server's next_bid, so concurrent
         # auction_update events for the same item (the websocket delivers several

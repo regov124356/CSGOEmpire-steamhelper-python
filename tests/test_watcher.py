@@ -82,3 +82,12 @@ if __name__ == "__main__":
         t()
         print(f"  ok  {t.__name__}")
     print(f"\n{len(tests)} passed")
+
+
+
+def test_pending_trade_caps_cold_cadence():
+    from watcher import PENDING_INTERVAL, has_pending
+    assert next_poll_delay(0, False, None, pending=True) == PENDING_INTERVAL
+    assert next_poll_delay(0, True, None, pending=True) == HOT_INTERVAL   # hot stays faster
+    assert has_pending([{"status": 3}]) and has_pending([{"status": 5}])
+    assert not has_pending([{"status": 11}, {"status": -1}, {"status": 6}])

@@ -68,6 +68,14 @@ class BiddingMixin:
                             self._my_bids.get(item_id, 0), bid_value)
                         return BidResult.SUCCESS
 
+                    if ERR_AUCTION_FINISHED in message.lower():
+                        # Ended under us (bought outright / pulled). Not an error;
+                        # forget it so queued or late updates don't re-bid it.
+                        logger.info(f"[bid] {item_id} auction already finished — "
+                                    f"dropping it")
+                        self._mark_auction_finished(item_id)
+                        return BidResult.FINISHED
+
                     if message == ERR_ONE_TRADE:
                         one_trade_retries += 1
                         if one_trade_retries > MAX_ONE_TRADE_RETRIES:

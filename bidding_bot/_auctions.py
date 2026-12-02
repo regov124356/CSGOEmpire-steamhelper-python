@@ -75,7 +75,8 @@ class AuctionsMixin:
     def _bid_reason(result) -> str:
         return {BidResult.INV_CAPPED: "inv_capped", BidResult.SELLER_CAP: "seller_cap",
                 BidResult.RATE_LIMITED: "rate_limited",
-                BidResult.NO_BALANCE: "no_balance"}.get(result, "other")
+                BidResult.NO_BALANCE: "no_balance",
+                BidResult.FINISHED: "auction_finished"}.get(result, "other")
 
     def _fail_reason(self, result):
         detail = self._last_bid_error
@@ -223,6 +224,17 @@ class AuctionsMixin:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def _mark_auction_finished(self, item_id) -> None:
+        """Forget an auction that ended under us: no more bids, off the dashboard."""
+        finished = self.__dict__.setdefault("_finished_auctions", set())
+        if len(finished) > 1000:                       # bounded; ids are one-shot
+            finished.clear()
+        finished.add(item_id)
+        for name in ("_missed_updates", "_my_bids", "_auction_info", "_last_highest"):
+            d = getattr(self, name, None)
+            if d is not None:
+                d.pop(item_id, None)
+
     def _end_chain(self, item_id) -> None:
         """Release an item's in-flight marker and replay any auction_update that was
         coalesced away while the chain ran (an outbid during our own POST)."""
@@ -274,6 +286,8 @@ class AuctionsMixin:
         item_id = item.get("id")
         highest = item.get("auction_highest_bid")
         if item_id is None or highest is None:
+            return
+        if item_id in self.__dict__.get("_finished_auctions", ()):
             return
 
         market_name = await self._market_name_for(item_id)
