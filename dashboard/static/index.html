@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SteamTrading – panel</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="tb-brand">
+      <span class="logo">◆</span>
+      <h1>SteamTrading</h1>
+      <span id="ws-status" class="ws-dot ws-connecting" title="Połączenie na żywo"></span>
+      <span id="ws-label" class="muted small">łączenie…</span>
+    </div>
+    <nav id="tabs" class="tabs">
+      <button type="button" data-tab="overview">Przegląd</button>
+      <button type="button" data-tab="feed">Aukcje na żywo <span id="tab-feed-badge" class="tab-badge hidden"></span></button>
+      <button type="button" data-tab="trades">Transakcje <span id="tab-trades-badge" class="tab-badge urgent hidden"></span></button>
+      <button type="button" data-tab="items">Przedmioty</button>
+      <button type="button" data-tab="purchases">Zakupy</button>
+      <button type="button" data-tab="stats">Statystyki</button>
+    </nav>
+    <div class="tb-right">
+      <span class="tb-acc"><span class="muted small">Aktywne konto</span> <strong id="tb-active">—</strong></span>
+      <span id="tb-cooldown" class="pill pill-warn hidden"></span>
+      <button id="tb-pause" type="button" class="pause-btn" title="Szybka pauza / wznowienie licytowania">…</button>
+      <button id="tb-gear" type="button" class="icon-btn" title="Ustawienia" aria-label="Ustawienia">⚙</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main>
+    <!-- Overview -->
+    <section id="tab-overview" class="tab" data-tab="overview">
+      <div id="ov-tiles" class="tiles"></div>
+      <div class="panel">
+        <div class="panel-head"><h2>Konta</h2><span id="fleet-updated" class="muted small"></span></div>
+        <div id="fleet-cards" class="acc-cards"></div>
+      </div>
+      <div class="ov-grid">
+        <div class="panel">
+          <div class="panel-head"><h2>Pilne: oferty do akceptacji</h2></div>
+          <div id="ov-sent" class="mini-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Moje aukcje</h2><span id="ov-auctions-count" class="muted small"></span></div>
+          <div id="ov-auctions" class="mini-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Ostatnie decyzje</h2><a href="#feed" class="link small" data-goto="feed">wszystkie →</a></div>
+          <div id="ov-recent" class="mini-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live feed -->
+    <section id="tab-feed" class="tab" data-tab="feed">
+      <div class="panel">
+        <div class="toolbar">
+          <div class="seg" id="f-view">
+            <button type="button" data-view="cards">Karty</button>
+            <button type="button" data-view="table">Tabela</button>
+          </div>
+          <select id="f-tracked" title="Śledzone">
+            <option value="all">Wszystkie przedmioty</option>
+            <option value="tracked">Tylko śledzone</option>
+            <option value="untracked">Tylko nieśledzone</option>
+          </select>
+          <label class="switch-label"><span class="switch"><input id="f-auctions" type="checkbox" checked><span class="slider"></span></span> Tylko aukcje</label>
+          <input id="f-search" type="search" placeholder="Szukaj nazwy…">
+          <label class="switch-label"><span class="switch"><input id="f-pause" type="checkbox"><span class="slider"></span></span> Wstrzymaj przewijanie</label>
+          <span id="f-pending" class="pill pill-info hidden"></span>
+          <span class="spacer"></span>
+          <span id="feed-count" class="muted small"></span>
+        </div>
+        <div class="toolbar toolbar-2">
+          <span class="muted small">Decyzje:</span>
+          <div id="f-decisions" class="chips"></div>
+        </div>
+        <div class="toolbar toolbar-2">
+          <span class="muted small">Powody (10 min):</span>
+          <div id="reason-counters" class="chips"></div>
+        </div>
+      </div>
+      <div id="feed-cards" class="feed-cards"></div>
+      <div id="feed-table-wrap" class="panel hidden">
+        <table class="tbl feed-tbl">
+          <thead><tr>
+            <th></th><th>Czas</th><th>Konto</th><th>Przedmiot</th><th>Kategoria</th><th class="num">Rynek</th><th class="num">Nasz max</th>
+            <th class="num" title="above_recommended">Ponad rek.</th><th class="num" title="seller_delivery_rate">Dostawy</th>
+            <th>Decyzja</th><th>Powód</th><th>Szczegóły</th><th>Koniec</th><th></th>
+          </tr></thead>
+          <tbody id="feed-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Trades + my auctions -->
+    <section id="tab-trades" class="tab" data-tab="trades">
+      <div class="panel">
+        <div class="panel-head"><h2>Transakcje i terminy</h2><span id="trades-count" class="muted small"></span></div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th></th><th>Przedmiot</th><th>Status</th><th>Konto</th><th class="num">Wartość</th>
+              <th>Partner</th><th>Do okna sporu</th><th>Wygasa</th><th>Utworzono</th>
+            </tr></thead>
+            <tbody id="trades-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>Moje aktywne aukcje</h2><span id="auctions-count" class="muted small"></span></div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th></th><th>Przedmiot</th><th>Konto</th><th class="num">Mój bid</th><th class="num">Max</th>
+              <th class="num">Najwyższy</th><th>Stan</th><th>Koniec</th>
+            </tr></thead>
+            <tbody id="auctions-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Items -->
+    <section id="tab-items" class="tab" data-tab="items">
+      <div id="items-cycle" class="cycle-banner"></div>
+      <div class="panel">
+        <div class="toolbar">
+          <input id="items-search" type="search" placeholder="Szukaj przedmiotu…">
+          <select id="items-filter">
+            <option value="all">Wszystkie</option>
+            <option value="enabled">Włączone</option>
+            <option value="disabled">Wyłączone</option>
+            <option value="stale">Nieaktualna cena (&gt; 60 min)</option>
+            <option value="auto">Dodane automatycznie</option>
+          </select>
+          <select id="items-sort">
+            <option value="market_hash_name:1">Sortuj: nazwa A→Z</option>
+            <option value="price_empire:-1">Sortuj: nasz max ↓</option>
+            <option value="price_empire:1">Sortuj: nasz max ↑</option>
+            <option value="price_float_usd:-1">Sortuj: CSFloat USD ↓</option>
+            <option value="age:-1">Sortuj: najstarsza cena</option>
+            <option value="age:1">Sortuj: najświeższa cena</option>
+          </select>
+          <span class="spacer"></span>
+          <div class="add-box">
+            <input id="items-add" type="text" list="dl-untracked" placeholder="Dodaj przedmiot po nazwie…">
+            <button id="items-add-btn" type="button" class="primary">+ Dodaj</button>
+          </div>
+        </div>
+        <div class="toolbar toolbar-2"><span id="items-count" class="muted small"></span><span id="items-msg" class="small"></span></div>
+      </div>
+      <div id="items-grid" class="item-grid"></div>
+    </section>
+
+    <!-- Purchases -->
+    <section id="tab-purchases" class="tab" data-tab="purchases">
+      <div id="purchases-summary" class="tiles"></div>
+      <div id="purchases-list" class="purchase-list"></div>
+    </section>
+
+    <!-- Market statistics -->
+    <section id="tab-stats" class="tab" data-tab="stats">
+      <div class="panel">
+        <div class="toolbar">
+          <span class="muted small">Okres:</span>
+          <div class="seg" id="st-presets"></div>
+          <button id="st-refresh" type="button">⟳ Odśwież</button>
+          <span class="spacer"></span>
+          <span id="st-status" class="small muted"></span>
+        </div>
+      </div>
+      <div id="st-tiles" class="tiles"></div>
+      <div class="panel">
+        <div class="panel-head"><h2>Wystawienia w czasie</h2><span class="muted small">najedź na słupek, aby zobaczyć szczegóły</span></div>
+        <div id="st-timeline" class="chart-box"></div>
+      </div>
+      <div class="st-grid">
+        <div class="panel"><div class="panel-head"><h2>Kategorie</h2></div><div id="st-cat" class="chart-box"></div></div>
+        <div class="panel"><div class="panel-head"><h2>Rzadkość</h2></div><div id="st-rarity" class="chart-box"></div></div>
+        <div class="panel"><div class="panel-head"><h2>Decyzje bota (powody)</h2></div><div id="st-reasons" class="chart-box"></div></div>
+        <div class="panel"><div class="panel-head"><h2>Przedziały cen</h2></div><div id="st-prices" class="chart-box"></div></div>
+      </div>
+      <div class="st-grid st-grid-wide">
+        <div class="panel">
+          <div class="panel-head"><h2>Najczęściej wystawiane</h2><span class="muted small">top 30</span></div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr>
+                <th class="num">#</th><th></th><th>Przedmiot</th><th class="num">Wystawień</th><th class="num">Aukcji</th>
+                <th class="num">Śr. wartość</th><th class="num">Min – max</th><th class="num">Śr. cena końcowa</th><th></th>
+              </tr></thead>
+              <tbody id="st-top"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Okazje do śledzenia</h2><span class="muted small">popularne, a nieśledzone</span></div>
+          <div id="st-opps" class="mini-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="drawer" class="drawer hidden" aria-label="Ustawienia">
+    <div class="drawer-head">
+      <h2>Ustawienia</h2>
+      <button id="drawer-close" type="button" class="icon-btn" aria-label="Zamknij">✕</button>
+    </div>
+    <div id="settings-form" class="drawer-body"></div>
+    <div class="drawer-foot">
+      <span id="settings-msg" class="small"></span>
+      <span class="spacer"></span>
+      <button id="settings-reset" type="button">Odrzuć zmiany</button>
+      <button id="settings-save" type="button" class="primary">Zapisz</button>
+    </div>
+  </aside>
+
+  <datalist id="dl-untracked"></datalist>
+  <datalist id="dl-names"></datalist>
+
+  <script src="app.js"></script>
+</body>
+</html>

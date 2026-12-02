@@ -39,6 +39,8 @@ class BiddingMixin:
                 except CSGOEmpireError as err:
                     payload = err.payload if isinstance(err.payload, dict) else {}
                     message = payload.get("message", "")
+                    # Last rejection text, surfaced on the dashboard feed.
+                    self._last_bid_error = message or str(err)
 
                     if err.status and err.status >= 500:
                         logger.error(f"[bid] {item_id} failed — server error")

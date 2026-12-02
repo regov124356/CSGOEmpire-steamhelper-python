@@ -86,6 +86,9 @@ class BuyNowMixin:
             # overshoot (a buy-now never enters _my_bids, so winning_bids_held
             # won't reflect it).
             self._cap.note_acquired()
+            self._feed({"id": item_id, "market_name": market_name,
+                        "market_value": int(price)}, "bid", "buynow_bought",
+                       detail="kupione z rynku (buy-now)")
         except CSGOEmpireError as err:
             payload = err.payload if isinstance(err.payload, dict) else {}
             msg = payload.get("message", "")
@@ -136,6 +139,11 @@ class BuyNowMixin:
         without this, both would get_listed_items then fight over the same listings,
         the loser wasting withdraw POSTs on items the winner already bought."""
         if market_name in self._scanning:
+            return
+        settings = self._settings
+        if not settings.get("buynow_enabled") or settings.get("bidding_paused"):
+            return
+        if settings.excluded(market_name) or settings.disabled(market_name):
             return
         self._scanning.add(market_name)
         try:

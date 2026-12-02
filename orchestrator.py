@@ -177,6 +177,7 @@ class Orchestrator:
         self.snapshot_stale_alert_after = snapshot_stale_alert_after
         self._now = now_fn
         self._watched: set[str] = set()
+        self.active_account: str | None = None   # account currently filling
 
     def _alert(self, message: str) -> None:
         logger.error(f"[orch] {message}")
@@ -342,6 +343,7 @@ class Orchestrator:
             self._ensure_watch(active, hot=True)      # active account: prompt acceptance
             if self.activate_watch is not None:
                 self.activate_watch(active)           # pin HOT for the whole fill
+            self.active_account = active.account_id
             logger.info(f"[orch] filling {active.account_id} "
                         f"(free {active.free_space}, pool {pool/100:.2f} C)")
             try:
@@ -354,6 +356,7 @@ class Orchestrator:
                 await self.filler.stop(active)
                 if self.deactivate_watch is not None:
                     self.deactivate_watch(active)     # rotate off: 33-min hot tail then cold
+                self.active_account = None
             if outcome == "stop":
                 logger.info("[orch] stop requested — halting fills, draining trades")
                 break

@@ -22,6 +22,7 @@ import multiprocessing
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 from contextlib import AsyncExitStack
 
 from accounts import account_id, empire_rl_key, invcap_snapshot_key
@@ -71,6 +72,9 @@ class AccountRuntime:
         self.empire_user_id = census.empire_user_id
         self.expected_steam_id = str(census.steam_id)
         self.census = census
+        # Last-known balance in coincents (census, then tips / live reads) — shown
+        # on the dashboard for accounts that aren't bidding (no metadata polling).
+        self.known_balance = getattr(census, "balance", None)
         self.steam_rl = steam_rl
         self.snapshot_key = invcap_snapshot_key(self.account_id)
         self.state_key = invcap_state_key(self.snapshot_key)
@@ -203,6 +207,40 @@ class BidderFiller:
             await self._stop_id(aid)
 
 
+async def _publish_fleet_state(dash, orch, runtimes, filler, watches, steam_rl,
+                               interval: float = 5.0) -> None:
+    """Every few seconds publish fleet-wide state for the dashboard: which account
+    is filling, each bidder's liveness, each trade watcher's cadence, and the Steam
+    inventory cool-down. Pure reads of in-memory state — no API calls."""
+    while True:
+        try:
+            now = time.time()
+            accounts = []
+            for aid, rt in runtimes.items():
+                w = watches.get(aid)
+                watch = None
+                if w is not None:
+                    watch = {"active": w.active, "outstanding": w.outstanding,
+                             "done": w.done, "next_tick_in": None}
+                accounts.append({
+                    "id": aid, "active": aid == orch.active_account,
+                    "bidder_alive": filler.is_alive(SimpleNamespace(account_id=aid))
+                    if aid == orch.active_account else None,
+                    "balance": (rt.known_balance / 100
+                                if rt.known_balance is not None else None),
+                    "watch": watch})
+            dash.set_state("fleet", {
+                "updated": now, "active_account": orch.active_account,
+                "steam_inventory_cooldown_s":
+                    steam_rl.inventory_blocked_for() if steam_rl else 0,
+                "accounts": accounts})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[fleet] dashboard state publish failed: {e!r}")
+        await asyncio.sleep(interval)
+
+
 def _telegram_alerter(telegram):
     """Sync fire-and-forget alert callable for the Orchestrator (None if no Telegram).
     Holds strong refs to the send tasks — asyncio keeps only weak ones."""
@@ -281,10 +319,18 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
     async def tipper(sender, receiver):
         s = runtimes[sender.account_id]
         r = runtimes[receiver.account_id]
-        return await tip_full_balance(s.empire, r.empire, r.empire_user_id)
+        res = await tip_full_balance(s.empire, r.empire, r.empire_user_id)
+        if getattr(res, "ok", False) and not getattr(res, "skipped", False):
+            # Dashboard's last-known balances (no extra metadata reads).
+            s.known_balance = 0
+            if r.known_balance is not None:
+                r.known_balance += res.amount
+        return res
 
     async def balance_of(handle):
-        return await balance_coincents(runtimes[handle.account_id].empire)
+        bal = await balance_coincents(runtimes[handle.account_id].empire)
+        runtimes[handle.account_id].known_balance = bal
+        return bal
 
     async def cap_source(handle):
         return await redis.get(runtimes[handle.account_id].state_key)
@@ -305,6 +351,8 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
         watch = AccountWatch(rt.account_id, bot, ensure_steam, left_at=left_at)
         watches[rt.account_id] = watch
         fleet.add(watch)
+
+    add_watch.watches = watches   # read-only view for the dashboard publisher
 
     def activate_watch(handle):
         """The account is now the active bidder — pin its watch HOT for the whole fill
@@ -330,7 +378,8 @@ def _make_ports(runtimes: dict, fleet: FleetWatcher, filler: BidderFiller, redis
 async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redis,
                     redis_host: str, redis_port: int, shared_max: int,
                     main_fallback_max: int, bidder_fallback_max: int,
-                    stop: asyncio.Event, force_quit: asyncio.Event) -> None:
+                    stop: asyncio.Event, force_quit: asyncio.Event,
+                    dash=None) -> None:
     """Census the fleet, orchestrate the fill-and-rotate, drain, and tear down.
 
     Shared infra (db, redis, telegram, price service, Steam guardrail) is built by the
@@ -412,6 +461,9 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
                            rt.empire, _token_getter(rt, steam_rl),
                            logger.prefixed(f"token:{aid}")))
                        for aid, rt in runtimes.items()]
+        if dash is not None:
+            token_tasks.append(asyncio.ensure_future(_publish_fleet_state(
+                dash, orch, runtimes, filler, add_watch.watches, steam_rl)))
         run_task = asyncio.ensure_future(orch.run())
         fq_task = asyncio.ensure_future(force_quit.wait())
         try:

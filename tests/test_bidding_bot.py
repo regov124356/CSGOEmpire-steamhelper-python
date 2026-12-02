@@ -469,6 +469,9 @@ def auction_bot(*, gate=None):
     bot._name_backoff = {}
     bot._auctions_lock = asyncio.Lock()
     bot._active_auctions = {}
+    bot._auction_info = {}
+    bot._last_highest = {}
+    bot._track_requested = set()
     bot.bids = []
 
     async def place(item_id, value, bid_max):
@@ -494,7 +497,7 @@ async def test_outbid_during_own_bid_is_replayed():
     gate = asyncio.Event()
     bot = auction_bot(gate=gate)
     first = asyncio.ensure_future(bot._consider_new_item(
-        {"id": 7, "market_name": "AK", "market_value": 1000}))
+        {"id": 7, "market_name": "AK", "market_value": 1000, "auction_ends_at": 9999999999}))
     await _settle()                                    # our first bid is in flight
     bot._active_auctions[7] = "AK"
     # competitor outbids while our POST is in flight -> coalesced, but kept
@@ -532,7 +535,7 @@ async def test_win_releases_marker_before_slow_refresh():
         await slow.wait()                              # GET stuck behind the limiter
     bot._refresh_active_auctions = slow_refresh
     await asyncio.wait_for(bot._consider_new_item(
-        {"id": 9, "market_name": "AK", "market_value": 1000}), timeout=1)
+        {"id": 9, "market_name": "AK", "market_value": 1000, "auction_ends_at": 9999999999}), timeout=1)
     assert bot._bidding_items == set()                 # not held during the GET
     assert bot._active_auctions[9] == "AK"             # remembered for defence
     slow.set()

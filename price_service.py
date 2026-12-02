@@ -40,8 +40,19 @@ ERROR_BACKOFF = 60  # longer wait when an entire pass failed (CSFloat down / 403
 class PriceService:
     def __init__(self, client: CSFloatClient, db: DB, divider: float,
                  cache: Optional[PriceCache] = None,
-                 publisher: Optional[PricePublisher] = None):
-        self.client = client
+                 publisher: Optional[PricePublisher] = None,
+                 settings=None, redis=None, dash=None):
+        # One or more CSFloat clients (one per API key). Each key has its own
+        # /listings budget (200/h — the binding limit), so N keys refresh ~N× as many
+        # items: the cycle is split across one worker per client.
+        self.clients = list(client) if isinstance(client, (list, tuple)) else [client]
+        self.client = self.clients[0]
+        # Live dashboard settings (pricing guards, disabled items, auto-track cap);
+        # None -> module defaults. ``redis`` drains the bidder's track requests,
+        # ``dash`` publishes auto-track info events.
+        self.settings = settings
+        self.redis = redis
+        self.dash = dash
         self.db = db
         self.divider = divider
         # Optional: when the bidder runs in-process, the same PriceCache is shared
@@ -55,7 +66,8 @@ class PriceService:
     # price computation
     # ------------------------------------------------------------------ #
     async def check_price(self, market_hash_name: str,
-                          prev_float: Optional[float] = None) -> Optional[tuple[int, int]]:
+                          prev_float: Optional[float] = None,
+                          client=None) -> Optional[tuple[int, int]]:
         """Return (empire_price, float_price) in cents/coincents, or None if the
         item currently has no usable market (no listings or no plain buy orders).
         ``prev_float`` = last stored valuation (cents), for the jump guard.
@@ -69,7 +81,8 @@ class PriceService:
         name = quote(market_hash_name, safe="")
         # get_all_listings returns {"listings": [...], "cursor": ...} (csfloat_api
         # >=1.1.0), not a bare list as in 1.0.2.
-        result = await self.client.get_all_listings(
+        client = client or self.client
+        result = await client.get_all_listings(
             sort_by="lowest_price", type_="buy_now", market_hash_name=name)
         listings = result["listings"]
         if not listings:
@@ -77,20 +90,25 @@ class PriceService:
 
         listing_price = listings[0].price
 
-        buy_orders = await self.client.get_buy_orders(listing_id=listings[0].id)
+        buy_orders = await client.get_buy_orders(listing_id=listings[0].id)
         unconditional = [bo for bo in (buy_orders or []) if not bo.expression]
         if not unconditional:
             return None
 
         buy_order_price = unconditional[0].price
+        s = self.settings
         float_price = math.floor(self.valuation(
-            market_hash_name, listing_price, buy_order_price, prev_float))
+            market_hash_name, listing_price, buy_order_price, prev_float,
+            bo_cap_factor=s.get("bo_cap_factor") if s else BO_CAP_FACTOR,
+            max_price_jump=s.get("max_price_jump") if s else MAX_PRICE_JUMP))
         empire_price = math.floor(math.floor(float_price * CSFLOAT_FEE) / self.divider)
         return empire_price, float_price
 
     @staticmethod
     def valuation(market_hash_name: str, listing_price: float, buy_order_price: float,
-                  prev_float: Optional[float] = None) -> float:
+                  prev_float: Optional[float] = None, *,
+                  bo_cap_factor: float = BO_CAP_FACTOR,
+                  max_price_jump: float = MAX_PRICE_JUMP) -> float:
         """CSFloat value (cents) we price an item at. Under $1: the top buy order.
         From $1: the listing/buy-order midpoint, capped at buy order × BO_CAP_FACTOR;
         and if that is more than MAX_PRICE_JUMP above the last stored valuation, just
@@ -98,8 +116,8 @@ class PriceService:
         if listing_price < 100:
             return buy_order_price
         value = min((listing_price + buy_order_price) / 2,
-                    buy_order_price * BO_CAP_FACTOR)
-        if prev_float and value > prev_float * (1 + MAX_PRICE_JUMP) \
+                    buy_order_price * bo_cap_factor)
+        if prev_float and value > prev_float * (1 + max_price_jump) \
                 and value > buy_order_price:
             logger.warning(
                 f"[price] {market_hash_name}: {value / 100:.2f}$ is "
@@ -113,19 +131,63 @@ class PriceService:
     # refresh loop
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
+        settings_task = (asyncio.ensure_future(self.settings.run())
+                         if self.settings is not None and self.settings.redis is not None
+                         else None)
+        try:
+            await self._run_loop()
+        finally:
+            if settings_task is not None:
+                settings_task.cancel()
+
+    async def _drain_track_requests(self) -> None:
+        """Start pricing names the bidder saw that match an include rule (auto-track),
+        up to the max_tracked cap. Best-effort: errors leave requests for next cycle."""
+        if self.redis is None or self.settings is None:
+            return
+        from dash_settings import TRACK_REQUESTS_KEY
+        try:
+            names = await self.redis.smembers(TRACK_REQUESTS_KEY)
+        except Exception as e:
+            logger.warning(f"[price] track requests unreadable: {e!r}")
+            return
+        for raw in names:
+            name = raw.decode() if isinstance(raw, bytes) else str(raw)
+            try:
+                await self.redis.srem(TRACK_REQUESTS_KEY, raw)
+                if not self.settings.get("auto_track"):
+                    continue
+                if await self.db.count_tracked_items() >= self.settings.get("max_tracked"):
+                    logger.warning(f"[price] auto-track {name} skipped — max_tracked "
+                                   f"{self.settings.get('max_tracked')} reached")
+                    continue
+                if await self.db.add_tracked_item(name):
+                    logger.info(f"[price] auto-tracking {name}")
+                    await self.redis.sadd("dash:auto_tracked", name)  # dashboard "auto" tag
+                    if self.dash is not None:
+                        self.dash.emit("feed", item_id=f"track:{name}", market_name=name,
+                                       decision="info", reason="auto_tracked",
+                                       tracked=True, auction=True,
+                                       detail="dodano do śledzenia (reguła include)")
+            except Exception as e:
+                logger.warning(f"[price] auto-track {name} failed: {e!r}")
+
+    async def _run_loop(self) -> None:
         while True:
             try:
+                await self._drain_track_requests()
                 rows = await self.db.check_item_prices()
+                if self.settings is not None:
+                    off = set(self.settings.get("disabled_items"))
+                    rows = [r for r in rows if r[1] not in off]
                 if not rows:
                     logger.warning("No items to price; retrying in 60s.")
                     await asyncio.sleep(60)
                     continue
 
-                logger.info(f"Refreshing prices for {len(rows)} items...")
-                errors = 0
-                for item_id, market_hash_name in rows:
-                    if not await self._refresh_one(item_id, market_hash_name):
-                        errors += 1
+                logger.info(f"Refreshing prices for {len(rows)} items "
+                            f"({len(self.clients)} CSFloat key(s))...")
+                errors = await self._refresh_all(rows)
 
                 # Whole pass failed (CSFloat outage / 403 storm) -> back off so we
                 # don't tight-loop hammering the API; otherwise a short breather.
@@ -138,7 +200,30 @@ class PriceService:
                 logger.exception(f"Price loop error: {e}")
                 await asyncio.sleep(ERROR_BACKOFF)
 
-    async def _refresh_one(self, item_id: int, market_hash_name: str) -> bool:
+    async def _refresh_all(self, rows) -> int:
+        """One pass over ``rows``: one worker per CSFloat client pulling from a
+        shared queue, so each key paces its own budget and a slow/blocked key
+        doesn't stall the others. Returns the number of failed refreshes."""
+        queue: asyncio.Queue = asyncio.Queue()
+        for row in rows:
+            queue.put_nowait(row)
+        errors = 0
+
+        async def worker(client):
+            nonlocal errors
+            while True:
+                try:
+                    item_id, name = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                if not await self._refresh_one(item_id, name, client=client):
+                    errors += 1
+
+        await asyncio.gather(*(worker(c) for c in self.clients))
+        return errors
+
+    async def _refresh_one(self, item_id: int, market_hash_name: str,
+                           client=None) -> bool:
         """Refresh one item. Returns False only on a fetch/DB error (a missing
         market is not an error), so the loop can detect a full-pass outage."""
         try:
@@ -150,7 +235,7 @@ class PriceService:
                 logger.warning(f"[price] previous price read failed for "
                                f"{market_hash_name}: {e!r} — jump guard skipped")
                 prev_float = None
-            result = await self.check_price(market_hash_name, prev_float)
+            result = await self.check_price(market_hash_name, prev_float, client=client)
             if result is None:
                 logger.info(f"No market data for {market_hash_name}; keeping old price.")
                 return True

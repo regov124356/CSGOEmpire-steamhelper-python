@@ -20,6 +20,10 @@ class ConnectionMixin:
     async def run(self) -> None:
         sweeper = asyncio.create_task(self._buynow_sweeper())
         cap_poll = asyncio.create_task(self._cap.run())
+        extras = [asyncio.create_task(self._settings.run())]
+        if self._dash is not None:
+            extras.append(asyncio.create_task(self._dash.run()))
+            extras.append(asyncio.create_task(self._publish_state_loop()))
         try:
             while not self._stopping:
                 try:
@@ -37,6 +41,8 @@ class ConnectionMixin:
         finally:
             sweeper.cancel()
             cap_poll.cancel()
+            for t in extras:
+                t.cancel()
         logger.info("[ws] bidder stopped")
 
     async def stop(self) -> None:
@@ -64,6 +70,7 @@ class ConnectionMixin:
         self._sio.on("init", self._on_init, namespace=NAMESPACE)
         self._sio.on("new_item", self._on_new_item, namespace=NAMESPACE)
         self._sio.on("auction_update", self._on_auction_update, namespace=NAMESPACE)
+        self._sio.on("deleted_item", self._on_deleted_item, namespace=NAMESPACE)
         self._sio.on("trade_status", self._on_trade_status, namespace=NAMESPACE)
         self._sio.on("disconnect", self._on_disconnect, namespace=NAMESPACE)
 
@@ -95,16 +102,46 @@ class ConnectionMixin:
         self._last_refresh = time.monotonic()
 
     async def _update_filters(self) -> None:
+        # Wide filter: receive EVERY new listing (auctions and buy-now, any price)
+        # and decide locally (_consider_new_item), so the dashboard can show why
+        # each one was or wasn't bid on. Volume is low (~20 listings/min) and every
+        # check is an in-memory lookup. Balance/price/auction gating that used to
+        # live in this server-side filter is enforced in _consider_new_item.
         if self._balance < MIN_BALANCE:
-            logger.info(f"[filters] balance too low to bid: {self._balance / 100:.2f} C")
-            return
-        await self._sio.emit("filters", {
-            "price_max": self._balance,
-            "per_page": PER_PAGE,
-            "auction": "yes",
-            "price_max_above": PRICE_MAX_ABOVE,
-        }, namespace=NAMESPACE)
-        logger.info(f"[filters] updated — balance {self._balance / 100:.2f} C")
+            logger.info(f"[filters] balance low: {self._balance / 100:.2f} C "
+                        f"(still watching all listings)")
+        await self._sio.emit("filters", {"per_page": PER_PAGE}, namespace=NAMESPACE)
+        logger.info(f"[filters] updated — all listings; balance "
+                    f"{self._balance / 100:.2f} C")
+
+    async def _publish_state_loop(self) -> None:
+        """Every few seconds, publish this bidder's live state for the dashboard:
+        balance and the auctions we hold or contest (with our max and countdown)."""
+        while True:
+            try:
+                self._dash.set_state(f"bidder:{self._account_label}",
+                                     self._dash_state())
+            except Exception:
+                pass
+            await asyncio.sleep(3)
+
+    def _dash_state(self) -> dict:
+        auctions = []
+        for item_id, my_bid in list(self._my_bids.items()):
+            info = self._auction_info.get(item_id, {})
+            highest = self._last_highest.get(item_id)
+            auctions.append({
+                "item_id": item_id,
+                "market_name": self._active_auctions.get(item_id) or info.get("name"),
+                "my_bid": my_bid / 100,
+                "max": info["max"] / 100 if info.get("max") is not None else None,
+                "highest": highest / 100 if highest is not None else None,
+                "leading": None if highest is None else highest <= my_bid,
+                "ends_at": info.get("ends_at"),
+            })
+        return {"ts": time.time(), "account": self._account_label,
+                "balance": self._balance / 100, "auctions": auctions,
+                "settings_loaded_at": getattr(self._settings, "loaded_at", 0.0)}
 
     async def _refresh_user_and_filters(self) -> None:
         # Coalesce bursts: skip the REST refetch if we just refreshed; the cached

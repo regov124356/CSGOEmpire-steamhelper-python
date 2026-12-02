@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import threading
+from contextlib import AsyncExitStack
 
 from dotenv import load_dotenv
 
@@ -80,16 +81,37 @@ async def run_all():
     # fleet, decoupled from which account is trading. It writes valuations to the DB + the
     # Redis price bus; every account's bidder reads the same snapshot. See the plan's
     # Pricing section.
-    float_key = users[0]["float"]["api_key"]
+    # Every distinct CSFloat key in the config prices in parallel (each key has its
+    # own 200/h /listings budget). sell_report shares the key of the account it runs on.
+    float_keys = list(dict.fromkeys(
+        (u.get("float") or {}).get("api_key") for u in users
+        if (u.get("float") or {}).get("api_key")))
+    if not float_keys:
+        raise ValueError("config has no CSFloat api_key")
 
-    async with CSFloatClient(float_key) as csfloat:
+    async with AsyncExitStack() as float_stack:
+        csfloats = [await float_stack.enter_async_context(CSFloatClient(k))
+                    for k in float_keys]
+        logger.info(f"[price] {len(csfloats)} CSFloat key(s) for pricing")
         # One process-local Steam IP guardrail shared by everything that touches Steam
         # across all accounts (per-account publishers + the fleet watcher) — protects
         # the shared IP from the ~6h per-IP 429 block. Steam is main-only.
         steam_rl = SteamRateLimiter()
         price_publisher = PricePublisher(host=redis_host, port=redis_port)
-        price_service = PriceService(client=csfloat, db=db, divider=divider,
-                                     cache=None, publisher=price_publisher)
+        # Dashboard plumbing (observer only): live settings + event/state bus over
+        # the same Redis. Never on a hot path; Redis down = dashboard goes quiet.
+        from dash_bus import DashBus
+        from dash_settings import SettingsCache
+        dash = DashBus(limiter_redis, source="main")
+        dash_task = asyncio.ensure_future(dash.run())
+        # Market history: every listing the bidder sees -> empire_listings.
+        from listing_recorder import ListingRecorder
+        recorder_task = asyncio.ensure_future(
+            ListingRecorder(redis_host, redis_port, db).run())
+        price_service = PriceService(client=csfloats, db=db, divider=divider,
+                                     cache=None, publisher=price_publisher,
+                                     settings=SettingsCache(limiter_redis),
+                                     redis=limiter_redis, dash=dash)
         price_task = asyncio.ensure_future(price_service.run())
 
         stop = asyncio.Event()
@@ -98,11 +120,15 @@ async def run_all():
         try:
             do_shutdown = await _run_fleet_supervised(
                 data, db=db, telegram=telegram, divider=divider, steam_rl=steam_rl,
+                dash=dash,
                 limiter_redis=limiter_redis, redis_host=redis_host, redis_port=redis_port,
                 stop=stop, force_quit=force_quit)
         finally:
             price_task.cancel()
-            await asyncio.gather(price_task, return_exceptions=True)
+            dash_task.cancel()
+            recorder_task.cancel()
+            await asyncio.gather(price_task, dash_task, recorder_task,
+                                 return_exceptions=True)
             await price_publisher.close()
             try:
                 await limiter_redis.aclose()
@@ -116,6 +142,7 @@ async def run_all():
 
 
 async def _run_fleet_supervised(data, *, db, telegram, divider, steam_rl, limiter_redis,
+                                dash=None,
                                 redis_host, redis_port, stop, force_quit) -> bool:
     """Install the Ctrl+C handling around the orchestrated fleet run. First Ctrl+C sets
     ``stop`` (halt fills, drain the fleet watcher) and — concurrently, so an unanswered
@@ -137,7 +164,8 @@ async def _run_fleet_supervised(data, *, db, telegram, divider, steam_rl, limite
         data, db=db, telegram=telegram, divider=divider, steam_rl=steam_rl,
         limiter_redis=limiter_redis, redis_host=redis_host, redis_port=redis_port,
         shared_max=SHARED_RL_MAX, main_fallback_max=MAIN_FALLBACK_MAX,
-        bidder_fallback_max=BIDDER_FALLBACK_MAX, stop=stop, force_quit=force_quit))
+        bidder_fallback_max=BIDDER_FALLBACK_MAX, stop=stop, force_quit=force_quit,
+        dash=dash))
     stop_wait = asyncio.ensure_future(stop.wait())
     do_shutdown = False
     try:

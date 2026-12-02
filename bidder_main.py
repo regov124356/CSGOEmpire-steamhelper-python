@@ -74,7 +74,12 @@ async def _run(cfg: dict, stop_event) -> None:
         if cfg.get("telegram_token") and cfg.get("telegram_chat_id"):
             from telegram import Telegram
             telegram = Telegram(cfg["telegram_token"], cfg["telegram_chat_id"])
+        from dash_bus import DashBus
+        from dash_settings import SettingsCache
         bidder = BiddingBot(empire=empire, cache=cache,
+                            settings=SettingsCache(limiter_redis),
+                            dash=DashBus(limiter_redis, source="bidder",
+                                         account=cfg.get("account_id") or ""),
                             cap_cfg=cfg.get("inventory_cap"), telegram=telegram,
                             redis=limiter_redis,
                             invcap_key=cfg.get("invcap_snapshot_key"),

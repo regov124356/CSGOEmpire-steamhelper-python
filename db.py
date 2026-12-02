@@ -133,6 +133,50 @@ class DB:
         )
         await self._run(query, (_num(price_empire), _num(price_float), id))
 
+    async def executemany(self, query: str, rows: list[tuple]) -> None:
+        """Batch write (listing history). One retry on a dropped connection."""
+        if not rows:
+            return
+        for attempt in range(2):
+            try:
+                async with self._pool.acquire() as conn:
+                    await conn.executemany(query, rows)
+                return
+            except Exception as err:
+                if attempt == 0 and self.is_connection_error(err):
+                    await asyncio.sleep(self._retry_delay)
+                    continue
+                raise
+
+    async def add_tracked_item(self, market_hash_name: str) -> bool:
+        """Start tracking (pricing) an item: ensure its `items` row and an empty
+        `item_prices` row, which PriceService then fills. True if newly tracked."""
+        await self._run("INSERT INTO items (market_hash_name) VALUES ($1) "
+                        "ON CONFLICT (market_hash_name) DO NOTHING", (market_hash_name,))
+        row = await self._run(
+            "INSERT INTO item_prices (item_id) SELECT id FROM items "
+            "WHERE market_hash_name = $1 ON CONFLICT (item_id) DO NOTHING "
+            "RETURNING item_id", (market_hash_name,), fetch="one")
+        return row is not None
+
+    async def count_tracked_items(self) -> int:
+        row = await self._run("SELECT count(*) FROM item_prices", fetch="one")
+        return int(row[0]) if row else 0
+
+    async def get_tracked_items(self) -> list[tuple]:
+        """Every tracked item: (id, market_hash_name, price_empire, price_float,
+        price_updated_at) — price fields NULL until first priced."""
+        return await self._run(
+            "SELECT i.id, i.market_hash_name, ip.price_empire, ip.price_float, "
+            "ip.price_updated_at FROM item_prices ip JOIN items i ON i.id = ip.item_id "
+            "ORDER BY i.market_hash_name", fetch="all")
+
+    async def get_recent_purchases(self, limit: int = 30) -> list[tuple]:
+        return await self._run(
+            "SELECT ps.purchased_date, i.market_hash_name, ps.purchase_price_empire, "
+            "ps.account_id FROM purchased_skins ps JOIN items i ON i.id = ps.item_id "
+            "ORDER BY ps.purchased_date DESC NULLS LAST LIMIT $1", (limit,), fetch="all")
+
     async def get_item_price_float(self, item_id: int) -> float | None:
         """The last stored CSFloat valuation (cents) for an item, or None if it was
         never priced. PriceService compares a fresh valuation against it to catch a

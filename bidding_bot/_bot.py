@@ -22,8 +22,21 @@ class BiddingBot(ConnectionMixin, AuctionsMixin, BiddingMixin, BuyNowMixin):
     def __init__(self, empire: CSGOEmpireClient, cache: PriceCache,
                  cap_cfg: dict | None = None, telegram=None, redis=None,
                  invcap_key: str | None = None, invcap_state_key: str | None = None,
-                 account_label: str = ""):
+                 account_label: str = "", settings=None, dash=None):
         self.empire = empire
+        # Live dashboard-editable settings (pause, max bid, include/exclude rules…)
+        # read from a background-refreshed cache — never awaited on the hot path.
+        # Without one, defaults apply (= the pre-dashboard behaviour).
+        from dash_settings import SettingsCache
+        self._settings = settings if settings is not None else SettingsCache(None)
+        # Dashboard event bus (fire-and-forget); None = no dashboard output.
+        self._dash = dash
+        self._account_label = account_label
+        self._last_bid_error: str | None = None
+        self._auction_info: dict[int, dict] = {}   # item_id -> {ends_at, max}
+        self._last_highest: dict[int, int] = {}    # item_id -> last seen highest bid
+        self._track_requested: set[str] = set()
+        self._redis = redis
         # Inventory cap: consulted before every NEW acquisition so the account never
         # hits Steam's ~1000-item limit. The authoritative count is published to
         # Redis by the main process (which owns the Steam client); the bidder reads

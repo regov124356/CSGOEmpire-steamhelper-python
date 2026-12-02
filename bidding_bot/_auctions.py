@@ -12,7 +12,76 @@ from csgoempire_client import CSGOEmpireError
 from .constants import *  # noqa: F401,F403 — shared tunables
 
 
+from dash_settings import SettingsCache
+
+_DEFAULT_SETTINGS = SettingsCache(None)   # read-only defaults (no dashboard)
+
+
+def _coins(v):
+    return None if v is None else v / 100
+
+
 class AuctionsMixin:
+    # Class-level fallbacks so a bare instance (tests build via __new__) works.
+    _dash = None
+    _settings = _DEFAULT_SETTINGS
+    _last_bid_error = None
+
+    # ------------------------------------------------------------------ #
+    # dashboard feed
+    # ------------------------------------------------------------------ #
+    def _feed(self, item: dict, decision: str, reason: str, *, detail=None,
+              bid_max=None, tracked=None) -> None:
+        """One dashboard feed event describing what we did with a listing. No-op
+        without a dashboard bus; never raises into the bidding path."""
+        if self._dash is None:
+            return
+        try:
+            name = item.get("market_name")
+            search = item.get("item_search") or {}
+            stats = item.get("depositor_stats") or {}
+            mv = item.get("market_value")
+            self._dash.emit(
+                "feed", item_id=item.get("id"), market_name=name,
+                market_value=mv / 100 if mv is not None else None,
+                max=bid_max / 100 if bid_max is not None else None,
+                tracked=(self.cache.get(name) is not None) if tracked is None else tracked,
+                decision=decision, reason=reason, detail=detail,
+                auction_ends_at=item.get("auction_ends_at"),
+                auction=bool(item.get("auction_ends_at")),
+                category=search.get("category"), type=search.get("type"),
+                sub_type=search.get("sub_type"), rarity=search.get("rarity"),
+                seller_delivery_rate=stats.get("delivery_rate_recent"),
+                above_recommended=item.get("above_recommended_price"),
+                icon_url=item.get("icon_url"), name_color=item.get("name_color"),
+                wear_name=item.get("wear_name"), wear=item.get("wear"),
+                purchase_price=_coins(item.get("purchase_price")),
+                suggested_price=_coins(item.get("suggested_price")),
+                seller_delivery_rate_long=stats.get("delivery_rate_long"),
+                seller_delivery_minutes_recent=stats.get("delivery_time_minutes_recent"),
+                bids_count=item.get("auction_number_of_bids"),
+                highest_bid=_coins(item.get("auction_highest_bid")))
+        except Exception:
+            pass
+
+    def _price_status(self, market_name: str):
+        """('ok', bid_max) | ('not_tracked', None) | ('stale', None)."""
+        if self.cache.get(market_name) is None:
+            return "not_tracked", None
+        bid_max = self._fresh_bid_max(market_name)
+        return ("ok", bid_max) if bid_max is not None else ("stale", None)
+
+    @staticmethod
+    def _bid_reason(result) -> str:
+        return {BidResult.INV_CAPPED: "inv_capped", BidResult.SELLER_CAP: "seller_cap",
+                BidResult.RATE_LIMITED: "rate_limited",
+                BidResult.NO_BALANCE: "no_balance"}.get(result, "other")
+
+    def _fail_reason(self, result):
+        detail = self._last_bid_error
+        if result is BidResult.FAILED and detail and "maximum offer value" in detail:
+            return "max_offer_cap", detail
+        return self._bid_reason(result), detail
     # ------------------------------------------------------------------ #
     # auction events
     # ------------------------------------------------------------------ #
@@ -30,6 +99,21 @@ class AuctionsMixin:
         market_value = item.get("market_value")
         if item_id is None or market_name is None or market_value is None:
             return
+        settings = self._settings
+        search = item.get("item_search") or {}
+
+        # The Empire filter is wide (every listing), so gate here. A listing without
+        # an auction end is a plain buy-now listing — never bid on it (buy-now deals
+        # go through the market-scan path).
+        if not item.get("auction_ends_at"):
+            self._feed(item, "skip", "not_auction")
+            return
+        if settings.excluded(market_name, search):
+            self._feed(item, "skip", "excluded")
+            return
+        if settings.disabled(market_name):
+            self._feed(item, "skip", "disabled")
+            return
 
         # T2: skip a name we were just seller-capped on — a burst of identical cases
         # is one seller's dump, so bidding the rest would only re-cap and burn POSTs.
@@ -40,36 +124,70 @@ class AuctionsMixin:
         if until is not None:
             if time.time() < until:
                 self._watch_for_buynow(market_name, item.get("auction_ends_at"))
+                self._feed(item, "skip", "seller_backoff")
                 return
             del self._name_backoff[market_name]
 
-        bid_max = self._fresh_bid_max(market_name)
-        if bid_max is None:
+        status, bid_max = self._price_status(market_name)
+        if status == "not_tracked":
+            detail = None
+            if (self._dash is not None and market_name not in self._track_requested
+                    and settings.wants_tracking(market_name, search)):
+                self._track_requested.add(market_name)
+                self._dash.request_track(market_name)
+                detail = "zgłoszono do śledzenia (reguła include)"
+            self._feed(item, "skip", "not_tracked", detail=detail, tracked=False)
             return
+        if status == "stale":
+            self._feed(item, "skip", "stale_price", tracked=True)
+            return
+        cap = settings.get("max_bid")
+        if cap is not None and int(cap * 100) < bid_max:
+            bid_max = int(cap * 100)
+            if bid_max < market_value:
+                self._feed(item, "skip", "over_max_bid", bid_max=bid_max)
+                return
         if bid_max < market_value:
+            self._feed(item, "skip", "over_max", bid_max=bid_max)
             return
         # Skip what we can't afford; otherwise Empire rejects every attempt with
         # "not enough coins" and the auction_update stream re-triggers it in a loop.
         if market_value > self._balance:
+            self._feed(item, "skip", "over_balance", bid_max=bid_max)
+            return
+        if settings.get("bidding_paused"):
+            self._feed(item, "skip", "paused", bid_max=bid_max)
             return
 
         # Coalesce: skip if a bid chain for this item is already in flight.
         if item_id in self._bidding_items:
+            self._feed(item, "skip", "in_flight", bid_max=bid_max)
             return
         self._bidding_items.add(item_id)
         try:
             logger.info(f"[auction] {item_id} {market_name} — "
                         f"market {market_value / 100:.2f} C / max {bid_max / 100:.2f} C")
+            self._last_bid_error = None
             result = await self._place_bid(item_id, int(market_value), bid_max)
             if result is BidResult.SUCCESS:
                 # Remember this win locally (we have id+name from the event) BEFORE
                 # releasing the in-flight marker, so a replayed/next outbid can find
                 # the name and defend it.
                 await self._remember_auction(item_id, market_name)
+                self._auction_info[item_id] = {
+                    "ends_at": item.get("auction_ends_at"), "max": bid_max,
+                    "name": market_name}
         finally:
             # Release right after the bid: everything below may wait on the rate
             # limiter, and an outbid arriving meanwhile must not be coalesced away.
             self._end_chain(item_id)
+
+        if result is BidResult.SUCCESS:
+            self._feed(item, "bid", "bid_placed", bid_max=bid_max,
+                       detail=f"{self._my_bids.get(item_id, market_value) / 100:.2f} C")
+        else:
+            reason, detail = self._fail_reason(result)
+            self._feed(item, "fail", reason, bid_max=bid_max, detail=detail)
 
         if result is BidResult.SUCCESS:
             # The authoritative GET is debounced so a seller-dump storm doesn't fire
@@ -114,7 +232,24 @@ class AuctionsMixin:
             self._spawn(self._consider_auction_update(missed))
 
     async def _on_auction_update(self, items) -> None:
+        if self._dash is not None:
+            # Market history (listing_recorder): latest highest bid of EVERY auction,
+            # one batched event per socket message.
+            self._dash.emit("auction_updates", items=[
+                {"item_id": i.get("id"), "highest_bid": _coins(i.get("auction_highest_bid")),
+                 "bids_count": i.get("auction_number_of_bids")}
+                for i in items if i.get("id") is not None])
         await asyncio.gather(*(self._consider_auction_update(i) for i in items))
+
+    async def _on_deleted_item(self, items) -> None:
+        """A listing left the market (sold, won or withdrawn) — history only."""
+        if self._dash is None:
+            return
+        ids = [i.get("id") if isinstance(i, dict) else i
+               for i in (items if isinstance(items, list) else [items])]
+        ids = [i for i in ids if isinstance(i, int)]
+        if ids:
+            self._dash.emit("listings_removed", ids=ids)
 
     async def _consider_auction_update(self, item) -> None:
         item_id = item.get("id")
@@ -123,7 +258,11 @@ class AuctionsMixin:
             return
 
         market_name = await self._market_name_for(item_id)
-        if not market_name or item.get("auction_highest_bidder") == self._user["id"]:
+        if not market_name:
+            return
+        if item_id in self._my_bids:
+            self._last_highest[item_id] = highest      # dashboard: leading/outbid
+        if item.get("auction_highest_bidder") == self._user["id"]:
             return
 
         # Stale-event guard: if the event's highest bid is at or below our own
@@ -133,18 +272,34 @@ class AuctionsMixin:
         if highest <= self._my_bids.get(item_id, 0):
             return
 
+        ev = {"id": item_id, "market_name": market_name,
+              "auction_ends_at": (self._auction_info.get(item_id) or {}).get("ends_at")}
+        settings = self._settings
+        if settings.excluded(market_name) or settings.disabled(market_name):
+            self._feed(ev, "skip", "excluded", detail="przebici — reguła wyklucza")
+            return
         bid_max = self._fresh_bid_max(market_name)
         if bid_max is None:
+            self._feed(ev, "skip", "stale_price", detail="przebici")
             return
+        cap = settings.get("max_bid")
+        if cap is not None:
+            bid_max = min(bid_max, int(cap * 100))
 
         # Empire requires exactly 1% above (rounded half away from zero); the
         # client helper implements that rule so the bid isn't rejected.
         bid = self.empire.min_next_bid(highest)
         if bid_max < bid:
+            self._feed(ev, "skip", "outbid", bid_max=bid_max,
+                       detail=f"najwyższa {highest / 100:.2f} C > nasz max")
             return
         # Skip what we can't afford (see _consider_new_item) — stops the futile
         # outbid loop while others keep raising an auction past our balance.
         if bid > self._balance:
+            self._feed(ev, "skip", "over_balance", bid_max=bid_max, detail="przebici")
+            return
+        if settings.get("bidding_paused"):
+            self._feed(ev, "skip", "paused", bid_max=bid_max, detail="przebici")
             return
 
         # Coalesce: a single in-flight chain already escalates this item to the
@@ -161,7 +316,15 @@ class AuctionsMixin:
             # Pass the real bid_max so _place_bid can immediately escalate when the
             # server rejects with a higher next_bid — avoids a full socket-event
             # round-trip per outbid step in fast-moving auctions.
+            self._last_bid_error = None
             result = await self._place_bid(item_id, bid, bid_max=bid_max)
+            if result is BidResult.SUCCESS:
+                self._feed(ev, "outbid", "outbid_placed", bid_max=bid_max,
+                           detail=f"{highest / 100:.2f} -> "
+                                  f"{self._my_bids.get(item_id, bid) / 100:.2f} C")
+            else:
+                reason, detail = self._fail_reason(result)
+                self._feed(ev, "fail", reason, bid_max=bid_max, detail=detail)
             if result is BidResult.NO_BALANCE:
                 await self._refresh_user_and_filters()
             # No buy-now watch here: an auction_update only fires when someone else
@@ -245,6 +408,11 @@ class AuctionsMixin:
         # only live auctions and doesn't grow unbounded over a long session.
         self._my_bids = {i: b for i, b in self._my_bids.items()
                          if i in self._active_auctions}
+        # Same pruning for the dashboard-only maps (bounded to live auctions).
+        self._auction_info = {i: v for i, v in self._auction_info.items()
+                              if i in self._active_auctions}
+        self._last_highest = {i: v for i, v in self._last_highest.items()
+                              if i in self._active_auctions}
         if not auctions:
             logger.info("[auction] none active")
         return True
