@@ -281,6 +281,9 @@ class AuctionsMixin:
             return
         if item_id in self._my_bids:
             self._last_highest[item_id] = highest      # dashboard: leading/outbid
+            ends = item.get("auction_ends_at")
+            if ends and item_id in self._auction_info:  # late bid may extend it
+                self._auction_info[item_id]["ends_at"] = ends
         if item.get("auction_highest_bidder") == self._user["id"]:
             return
 

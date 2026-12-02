@@ -9,6 +9,9 @@ logger = _logger.prefixed("bidder")
 from .constants import *  # noqa: F401,F403 — shared tunables
 
 
+# Seconds past auction_ends_at before the dashboard stops listing an auction.
+AUCTION_ENDED_GRACE = 15
+
 class ConnectionMixin:
     @property
     def _user(self) -> dict:
@@ -127,8 +130,15 @@ class ConnectionMixin:
 
     def _dash_state(self) -> dict:
         auctions = []
+        now = time.time()
+        won = self.__dict__.get("_won_reported") or set()
         for item_id, my_bid in list(self._my_bids.items()):
             info = self._auction_info.get(item_id, {})
+            # _my_bids is pruned only on the debounced GET /auctions refresh, so an
+            # ended/won auction would linger as "leading" on the dashboard.
+            ends = info.get("ends_at")
+            if item_id in won or (ends and now > ends + AUCTION_ENDED_GRACE):
+                continue
             highest = self._last_highest.get(item_id)
             auctions.append({
                 "item_id": item_id,
