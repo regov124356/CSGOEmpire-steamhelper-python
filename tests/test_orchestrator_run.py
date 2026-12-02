@@ -383,6 +383,26 @@ async def test_stale_snapshot_alerts_once():
     assert len([m for m in sent if "no fresh inventory snapshot" in m]) == 1
 
 
+def test_prefer_funded_keeps_pool_within_margin():
+    from orchestrator import prefer_funded
+    a = AccountHandle("a", 1, free_space=938, balance=0)
+    b = AccountHandle("b", 2, free_space=937, balance=242_137)
+    assert [h.account_id for h in prefer_funded([a, b], 50)] == ["b", "a"]
+    a.free_space = 990                                   # 53 more free -> rebalance
+    assert [h.account_id for h in prefer_funded([a, b], 50)] == ["a", "b"]
+    b.balance = 0                                        # nobody funded -> unchanged
+    assert [h.account_id for h in prefer_funded([a, b], 50)] == ["a", "b"]
+
+
+async def test_run_skips_tip_when_funded_account_within_margin():
+    world = FakeWorld({"b": 50_000})
+    fleet = FakeFleet()
+    ha = AccountHandle("a", 1, free_space=938, balance=0)
+    hb = AccountHandle("b", 2, free_space=937, balance=50_000)
+    await _orch([ha, hb], world, fleet).run()
+    assert world.started[0] == "b"                       # filled where the pool is
+
+
 async def _run():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and asyncio.iscoroutinefunction(v)]

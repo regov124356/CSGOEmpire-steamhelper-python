@@ -31,7 +31,8 @@ from census import census_account, sort_census
 from csgoempire_client import CSGOEmpireClient
 from inventory_cap import InventoryCountPublisher, state_key as invcap_state_key
 from logger import logger
-from orchestrator import (Orchestrator, AccountHandle, ROTATE_SUSTAIN_SECONDS)
+from orchestrator import (Orchestrator, AccountHandle, ROTATE_SUSTAIN_SECONDS,
+                          REBALANCE_FREE_MARGIN)
 from steam_ratelimit import STEAM_PRIO_LOGIN, STEAM_LOGIN_SETTLE
 from tipping import tip_full_balance, balance_coincents
 from trade_bot import TradeBot, empire_token_loop
@@ -499,7 +500,9 @@ async def run_fleet(data: dict, *, db, telegram, divider, steam_rl, limiter_redi
             deactivate_watch=deactivate_watch, stop=stop,
             alert=_telegram_alerter(telegram),
             sustain=float(orch_cfg.get("rotate_sustain_seconds", ROTATE_SUSTAIN_SECONDS)),
-            poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)))
+            poll_interval=float(orch_cfg.get("cap_poll_seconds", 10.0)),
+            rebalance_margin=int(orch_cfg.get("rebalance_free_margin",
+                                              REBALANCE_FREE_MARGIN)))
 
         # Keep every account's Steam access token alive on Empire for the whole run
         # (bidding, filling and the drain). Was TradeBot.run()'s job in the old

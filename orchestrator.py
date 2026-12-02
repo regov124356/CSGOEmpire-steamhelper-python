@@ -57,6 +57,27 @@ def build_plan(census_results: list) -> list:
     return [c for c in census_results if c.ok and c.free_space > 0]
 
 
+# Don't move the whole pool to another account for a trivial free-space edge: the
+# account already holding the pool keeps filling unless another has MORE than this
+# many extra free slots (avoids a pointless full-balance tip on every restart).
+REBALANCE_FREE_MARGIN = 50
+
+
+def prefer_funded(plan: list, margin: int = REBALANCE_FREE_MARGIN) -> list:
+    """Reorder the fill plan so the account already holding the most coins goes
+    first, unless the most-free account beats it by more than ``margin`` slots.
+    Only the first pick changes; the rest keep their most-free-first order."""
+    if len(plan) < 2:
+        return plan
+    funded = max(plan, key=lambda h: getattr(h, "balance", 0) or 0)
+    best = plan[0]
+    if funded is best or (getattr(funded, "balance", 0) or 0) <= 0:
+        return plan
+    if best.free_space - funded.free_space > margin:
+        return plan
+    return [funded] + [h for h in plan if h is not funded]
+
+
 def parse_cap_state(raw, now: float, *, stale_ttl: float = CAP_STATE_STALE_TTL):
     """Decode the bidder's published cap state. Returns (stopped, fresh):
     ``stopped`` is the hysteresis latch, ``fresh`` is False when there's no state or it
@@ -153,6 +174,7 @@ class Orchestrator:
                  max_bidder_restarts: int = MAX_BIDDER_RESTARTS,
                  bidder_restart_delay: float = BIDDER_RESTART_DELAY,
                  snapshot_stale_alert_after: float = SNAPSHOT_STALE_ALERT_AFTER,
+                 rebalance_margin: int = REBALANCE_FREE_MARGIN,
                  now_fn=time.time):
         self.handles = handles
         self.fleet = fleet
@@ -175,6 +197,7 @@ class Orchestrator:
         self.max_bidder_restarts = max_bidder_restarts
         self.bidder_restart_delay = bidder_restart_delay
         self.snapshot_stale_alert_after = snapshot_stale_alert_after
+        self.rebalance_margin = rebalance_margin
         self._now = now_fn
         self._watched: set[str] = set()
         self.active_account: str | None = None   # account currently filling
@@ -326,7 +349,11 @@ class Orchestrator:
                 pass
 
     async def run(self) -> None:
-        plan = build_plan(self.handles)
+        plan = prefer_funded(build_plan(self.handles), self.rebalance_margin)
+        if plan and plan[0] is not build_plan(self.handles)[0]:
+            logger.info(f"[orch] keeping the pool on {plan[0].account_id} (free "
+                        f"{plan[0].free_space}) — most-free account is within "
+                        f"{self.rebalance_margin} slots, no rebalance tip")
         self._seed_watches()
         if not plan:
             logger.info("[orch] no account has free space — nothing to fill")
