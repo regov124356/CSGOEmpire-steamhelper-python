@@ -6,8 +6,26 @@ import time
 
 from steampy.client import SteamClient as SteampyClient
 from steampy.exceptions import InvalidCredentials
+from steampy.login import LoginExecutor
+from steampy.models import SteamUrl
 
 from logger import logger
+
+
+def _finalize_login(self):
+    """steampy 1.2.0 posts /jwt/finalizelogin without Origin/Referer; Steam now
+    answers that with an empty 403, which steampy reports as a JSONDecodeError.
+    Same request, plus the headers the browser sends."""
+    data = {
+        "nonce": self.refresh_token,
+        "sessionid": self.session.cookies["sessionid"],
+        "redir": f"{SteamUrl.COMMUNITY_URL}/login/home/?goto=",
+    }
+    headers = {"Referer": f"{SteamUrl.COMMUNITY_URL}/", "Origin": SteamUrl.COMMUNITY_URL}
+    return self.session.post(SteamUrl.LOGIN_URL + "/jwt/finalizelogin", data=data, headers=headers)
+
+
+LoginExecutor._finalize_login = _finalize_login
 
 # Refresh the login this many seconds before the access token actually expires,
 # so a request never goes out on an about-to-die token.
