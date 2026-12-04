@@ -8,6 +8,7 @@ from steampy.client import SteamClient as SteampyClient
 from steampy.exceptions import InvalidCredentials
 from steampy.login import LoginExecutor
 from steampy.models import SteamUrl
+from steampy.utils import account_id_to_steam_id
 
 from logger import logger
 
@@ -80,6 +81,13 @@ class SteamClient(SteampyClient):
         except (InvalidCredentials, ValueError) as err:
             logger.error(f"Error: {err}")
             sys.exit()
+
+    def _fetch_trade_partner_id(self, trade_offer_id: str) -> str:
+        """steampy 1.2.0 scrapes `g_ulTradePartnerSteamID` from the offer page HTML;
+        Steam no longer serves it there, so accept_trade_offer fails with
+        'substring not found'. Take the partner from the API's accountid_other."""
+        offer = self.get_trade_offer(trade_offer_id, use_webtoken=True)
+        return account_id_to_steam_id(offer["response"]["offer"]["accountid_other"])
 
     # ------------------------------------------------------------------ #
     # token freshness
